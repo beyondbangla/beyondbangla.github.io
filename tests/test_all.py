@@ -1031,10 +1031,85 @@ class SocialTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             social.card_html("একটি খবর", "জাতীয়", "", "২৪ ডিসেম্বর ২০২৬", "site.example", None, "bn")
 
-    def test_the_caption_is_the_headline_only(self):
-        from aggregator import social
+    def caption_for(self, c, **cfg_extra):
+        from aggregator import render as rnd, social, topics
+        cfg = dict(self.cfg, **cfg_extra)
+        ctx = rnd.Ctx(cfg, [{"id": f"o{i}", "name": f"Paper {i}"} for i in range(12)], self.NOW)
+        lex = topics.Lexicon.load(ROOT / "lexicon.json")
+        return social.caption(c, ctx, lex, cfg)
+
+    def test_the_caption_has_headline_sources_and_hashtags_but_no_link(self):
         c = self.story(n=12, title="একটি খবর")
-        self.assertEqual(social.caption(c), "একটি খবর")
+        paras = self.caption_for(c).split("\n\n")
+        self.assertEqual(paras[0], "একটি খবর")
+        self.assertEqual(len(paras), 3)                       # no summary: headline, sources, hashtags
+        self.assertIn("Paper 0, Paper 1, Paper 2", paras[1])
+        self.assertNotIn("Paper 3", paras[1])                 # three outlets at most
+        self.assertIn("কমেন্টে", paras[1])
+        self.assertNotIn("http", self.caption_for(c))
+        self.assertNotIn("12", paras[1])                      # no outlet count
+        self.assertTrue(paras[2].startswith("#BeyondBangla"))
+
+    def test_a_publisher_summary_becomes_the_second_paragraph(self):
+        c = self.story(n=4, title="একটি খবর")
+        c["articles"][1]["desc"] = "প্রথম বাক্য এখানে। দ্বিতীয় বাক্য এখানে। " + "অনেক লম্বা তৃতীয় বাক্য " * 20 + "।"
+        paras = self.caption_for(c).split("\n\n")
+        self.assertEqual(len(paras), 4)
+        self.assertEqual(paras[1], "প্রথম বাক্য এখানে। দ্বিতীয় বাক্য এখানে।")   # whole sentences only, under the limit
+        self.assertLessEqual(len(paras[1]), self.cfg["social_summary_chars"])
+
+    def test_one_very_long_sentence_is_cut_at_a_word_with_an_ellipsis(self):
+        from aggregator import social
+        text = " ".join(["শব্দ"] * 80) + "।"
+        cut = social._cut(text, 50)
+        self.assertTrue(cut.endswith("…"))
+        self.assertLessEqual(len(cut), 51)
+        self.assertEqual(social._cut("ছোট লেখা।", 50), "ছোট লেখা।")
+
+    def test_a_summary_that_repeats_the_headline_or_is_graphic_is_left_out(self):
+        from aggregator import social
+        c = self.story(n=4, title="তারেক রহমান ঢাকায় ফিরছেন")
+        c["articles"][0]["desc"] = "তারেক রহমান ঢাকায় ফিরছেন।"
+        c["articles"][1]["desc"] = "ঘটনাস্থলে লাশ পাওয়া গেছে।"
+        self.assertEqual(social.summary_line(c, self.cfg), "")
+        c["articles"][2]["desc"] = "বিমানবন্দরে কড়া নিরাপত্তা থাকবে বলে জানিয়েছে পুলিশ।"
+        self.assertEqual(social.summary_line(c, self.cfg), "বিমানবন্দরে কড়া নিরাপত্তা থাকবে বলে জানিয়েছে পুলিশ।")
+
+    def test_hashtags_always_start_with_the_brand_tag_and_stay_within_the_limit(self):
+        from aggregator import render as rnd, social, topics
+        lex = topics.Lexicon.load(ROOT / "lexicon.json")
+        title = "তারেক রহমান ও শেখ হাসিনাকে নিয়ে নির্বাচনের আলোচনা"
+        c = self.story(n=5, title=title)
+        tags = social.hashtags(c, lex, self.cfg)
+        self.assertEqual(tags[0], "#BeyondBangla")
+        self.assertIn("#রাজনীতি", tags)
+        self.assertLessEqual(len(tags), 5)
+        self.assertEqual(len(tags), len(set(t.lower() for t in tags)))
+        self.assertEqual(social.hashtags(c, lex, dict(self.cfg, social_max_hashtags=1)), ["#BeyondBangla"])
+        plain = self.story(n=5, title="একটি খবর", cat="")
+        self.assertEqual(social.hashtags(plain, lex, self.cfg), ["#BeyondBangla"])   # even with nothing to add
+
+    def test_a_person_named_in_only_one_outlets_headline_is_not_tagged(self):
+        from aggregator import social, topics
+        lex = topics.Lexicon.load(ROOT / "lexicon.json")
+        c = self.story(n=5, title="একটি খবর")
+        c["articles"][0]["title"] = "শেখ হাসিনা নিয়ে একটি খবর"
+        self.assertNotIn("#শেখ_হাসিনা", social.hashtags(c, lex, self.cfg))
+        c["articles"][1]["title"] = "শেখ হাসিনা নিয়ে আরেকটি খবর"
+        self.assertIn("#শেখ_হাসিনা", social.hashtags(c, lex, self.cfg))
+
+    def test_a_hashtag_keeps_bangla_vowel_signs_and_drops_punctuation(self):
+        from aggregator import social
+        self.assertEqual(social.hashtag("শেখ হাসিনা"), "#শেখ_হাসিনা")
+        self.assertEqual(social.hashtag("কিশোরগঞ্জ, ঢাকা!"), "#কিশোরগঞ্জ_ঢাকা")
+        self.assertEqual(social.hashtag("U.S. - China"), "#US_China")
+        self.assertEqual(social.hashtag("!!"), "")
+        self.assertEqual(social.hashtag(""), "")
+
+    def test_the_card_headline_sits_in_the_middle_of_the_white_panel(self):
+        from aggregator import social
+        self.assertIn("margin:auto 0", social.CARD_CSS.split("h1{", 1)[1].split("}", 1)[0])
+        self.assertNotIn("margin-top:auto", social.CARD_CSS)
 
     def make(self, chosen, get_image, render, out, **cfg_extra):
         from aggregator import render as rnd, social, topics
@@ -1052,7 +1127,8 @@ class SocialTests(unittest.TestCase):
             q, skipped = self.make([c], lambda url, ua: (_png(1200, 800), "png"), lambda page, path: made.append((page, path)), tmp)
             self.assertEqual((len(q), skipped), (1, 0))
             self.assertEqual(q[0]["photo_credit"], "Paper 0")
-            self.assertEqual(q[0]["caption"], c["title"])
+            self.assertTrue(q[0]["caption"].startswith(c["title"] + "\n\n"))
+            self.assertIn("#BeyondBangla", q[0]["caption"])
             self.assertEqual(q[0]["comment"], f"{self.cfg['site_url']}/story/{c['id']}.html")
             self.assertIn("data:image/png", made[0][0])
             self.assertEqual(json.loads((tmp / "queue.json").read_text(encoding="utf-8"))[0]["id"], c["id"])
