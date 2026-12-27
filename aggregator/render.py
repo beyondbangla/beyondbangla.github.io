@@ -64,6 +64,7 @@ UI = {
         "people_empty": "এই সময়ে গণনার মতো যথেষ্ট শিরোনাম নেই।",
         "headlines_n": "{n}টি শিরোনাম",
         "stories_n": "{n}টি খবর",
+        "headlines_in": "শিরোনামে এসেছে",
         "topic_intro": "গত ২৪ ঘণ্টায় {h}টি শিরোনামে এসেছে, মোট {s}টি খবরে।",
         "poll_title": "আজকের জরিপ",
         "poll_kind_politics": "রাজনীতি",
@@ -145,6 +146,7 @@ UI = {
         "people_empty": "Not enough headlines to count in this period.",
         "headlines_n": "{n} headlines",
         "stories_n": "{n} stories",
+        "headlines_in": "headlines",
         "topic_intro": "In {h} headlines over the last 24 hours, across {s} stories.",
         "poll_title": "Today's poll",
         "poll_kind_politics": "Politics",
@@ -399,7 +401,7 @@ def _people_rows(ctx: Ctx, rows: list, kind: str) -> str:
     out = []
     for r in rows:
         name = r["name"].get(ctx.ui) or r["name"].get("bn")
-        sub = t["stories_n"].format(n=ctx.n(r["stories"]))
+        sub = t["headlines_in"]
         out.append(
             '<li class="pp-row">'
             '<span class="lb-rank" aria-hidden="true"></span>'
