@@ -6,8 +6,8 @@ How it works
    A story without a sharp, usable photo is skipped: nothing is ever posted without a real photo.
 2. The build writes the cards and a queue file (queue.json) to a folder that is NOT part of the website.
 3. A later workflow step runs `python -m aggregator.social post`. It posts the card to a Facebook Page
-   with the Graph API. The caption is the headline only. The link to the story page on this site goes in the
-   first comment. Nothing is posted unless FB_PAGE_ID and FB_PAGE_TOKEN are set. Without them the step
+   with the Graph API. The caption is the headline, a short publisher summary (when there is one), the sources
+   and hashtags (#BeyondBangla always). The link to the story page on this site goes in the first comment. Nothing is posted unless FB_PAGE_ID and FB_PAGE_TOKEN are set. Without them the step
    is a dry run: it only says what it would post.
 
 Limits (all in config.json): a minimum number of outlets, a maximum age, a gap between posts, a daily cap.
@@ -24,6 +24,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -278,8 +279,8 @@ body{font-family:'BB','Noto Sans Bengali','Noto Sans',sans-serif;font-weight:500
 .cat{position:absolute;left:48px;top:44px;background:#d9480f;color:#fff;font-weight:700;font-size:38px;line-height:1;padding:14px 28px 16px;border-radius:999px}
 .credit{position:absolute;right:36px;bottom:28px;background:rgba(0,0,0,.62);color:#fff;font-size:28px;line-height:1;padding:11px 20px 13px;border-radius:10px}
 .pn{flex:1;padding:38px 56px 26px;display:flex;flex-direction:column;border-top:10px solid #0b6b4f}
-h1{font-weight:700;line-height:1.32;text-wrap:balance;color:#14181f;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:5;overflow:hidden}
-.date{margin-top:auto;font-size:30px;color:#5d6675;line-height:1.3}
+h1{font-weight:700;line-height:1.32;text-wrap:balance;color:#14181f;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:5;overflow:hidden;margin:auto 0}
+.date{font-size:30px;color:#5d6675;line-height:1.3}
 .ft{height:110px;background:#0b1913;color:#fff;display:flex;align-items:center;justify-content:space-between;padding:0 48px;flex:none}
 .brand{display:flex;align-items:center;gap:22px}
 .logo svg{width:70px;height:70px;display:block}
@@ -351,9 +352,102 @@ def render_png(page: str, out: Path, chrome: str = "") -> None:
     out.write_bytes(data)
 
 
-def caption(c: dict) -> str:
-    """The post text is the headline and nothing else. The link goes in the first comment."""
-    return c["title"]
+BRAND_TAG = "#BeyondBangla"
+# One hashtag per category. "national" is about Bangladesh, so it gets the country tag.
+CATEGORY_TAGS = {"national": "বাংলাদেশ", "politics": "রাজনীতি", "economy": "অর্থনীতি", "international": "আন্তর্জাতিক",
+                 "sports": "খেলাধুলা", "entertainment": "বিনোদন"}
+SENTENCE_END = re.compile(r"(?<=[।?!.])\s+")
+
+
+def hashtag(text: str) -> str:
+    """'শেখ হাসিনা' becomes '#শেখ_হাসিনা'. Letters, vowel signs and digits stay, spaces become '_',
+    and punctuation goes. Returns '' when nothing is left."""
+    out = []
+    for ch in text.strip():
+        kind = unicodedata.category(ch)
+        if ch in "_\u200c\u200d" or kind[0] in "LMN":
+            out.append(ch)
+        elif kind[0] == "Z" or ch in "-\u2013\u2014":
+            out.append("_")
+    tag = re.sub(r"_+", "_", "".join(out)).strip("_")
+    return f"#{tag}" if tag else ""
+
+
+def hashtags(c: dict, lexicon, cfg: dict) -> list:
+    """The brand tag always comes first. Then the category, then the people and topics named in the headlines.
+    At most `social_max_hashtags` in all (the brand tag is never dropped)."""
+    limit = max(1, int(cfg.get("social_max_hashtags", 5)))
+    cat_tags = {**CATEGORY_TAGS, **cfg.get("social_category_tags", {})}
+    tags = [BRAND_TAG]
+    seen = {BRAND_TAG.lower()}
+
+    def add(tag):
+        if tag and tag.lower() not in seen and len(tags) < limit:
+            seen.add(tag.lower())
+            tags.append(tag)
+
+    add(hashtag(cat_tags.get(c.get("cat", ""), "")))
+    counts = lexicon.entity_counts([a["title"] for a in c["articles"]])
+    main = set(lexicon.entity_counts([c["title"]]))
+    people_first = lambda i: lexicon.entities[i].get("kind") != "person"
+    for ent_id in sorted(counts, key=lambda i: (i not in main, people_first(i), -counts[i])):
+        if ent_id in main or counts[ent_id] >= 2:  # named in one outlet's headline only: too weak for a tag
+            add(hashtag(lexicon.entities[ent_id]["name"]["bn"]))
+    return tags
+
+
+def _cut(text: str, limit: int) -> str:
+    """Whole sentences up to `limit` characters. When even the first sentence is longer, cut at a word and add '…'."""
+    if len(text) <= limit:
+        return text
+    out = ""
+    for part in SENTENCE_END.split(text):
+        nxt = f"{out} {part}".strip()
+        if len(nxt) > limit:
+            break
+        out = nxt
+    if out:
+        return out
+    return text[:limit].rsplit(" ", 1)[0].rstrip(" ,;:-\u2013\u2014") + "…"
+
+
+def summary_line(c: dict, cfg: dict) -> str:
+    """A short line from a publisher's own summary (the description in its RSS feed), or ''.
+    A summary that only repeats the headline, or holds a word from the skip list, is not used."""
+    limit = int(cfg.get("social_summary_chars", 170))
+    skip = [w.lower() for w in cfg.get("social_skip_words", DEFAULT_SKIP_WORDS)]
+    strip = "।,.:;!?\"'“”‘’()-\u2013\u2014"
+    title_words = {w.strip(strip) for w in c["title"].split()} - {""}
+    for a in c["articles"]:
+        desc = " ".join(str(a.get("desc") or "").split())
+        if not desc or any(w in desc.lower() for w in skip):
+            continue
+        words = {w.strip(strip) for w in desc.split()}
+        if title_words and len(title_words & words) / len(title_words) >= 0.8:
+            continue  # it repeats the headline
+        return _cut(desc, limit)
+    return ""
+
+
+def caption(c: dict, ctx, lexicon, cfg: dict) -> str:
+    """The post text: the headline, a short summary when a publisher gave one, the sources, and hashtags.
+    Each part is its own paragraph. The link to the story page goes in the first comment, not here."""
+    bn = c.get("lang", "bn") == "bn"
+    parts = [c["title"]]
+    summary = summary_line(c, cfg)
+    if summary:
+        parts.append(summary)
+    names = []
+    for oid in c.get("outlets") or [a["outlet"] for a in c["articles"]]:
+        name = ctx.outlet_name(oid)
+        if name and name not in names:
+            names.append(name)
+    names = names[: int(cfg.get("social_credit_outlets", 3))]
+    if names:
+        joined = ", ".join(names)
+        parts.append(f"সূত্র: {joined}। বিস্তারিত ও মূল লিংক কমেন্টে।" if bn else f"Sources: {joined}. Links in the first comment.")
+    parts.append(" ".join(hashtags(c, lexicon, cfg)))
+    return "\n\n".join(parts)
 
 
 def make_cards(candidates: list, ctx, lexicon, direct_ids: set, meta: dict, now: datetime, cfg: dict,
@@ -413,7 +507,7 @@ def make_cards(candidates: list, ctx, lexicon, direct_ids: set, meta: dict, now:
         story_url = f"{ctx.site_url}/story/{c['id']}.html"
         queue.append({
             "id": c["id"], "title": c["title"], "n": c["n_outlets"], "lang": c["lang"], "card": name,
-            "photo_credit": credit, "photo_url": photo_url, "caption": caption(c), "comment": story_url,
+            "photo_credit": credit, "photo_url": photo_url, "caption": caption(c, ctx, lexicon, cfg), "comment": story_url,
             "urls": [a["url"] for a in c["articles"]], "story_url": story_url,
         })
     (out_dir / "queue.json").write_text(json.dumps(queue, ensure_ascii=False, indent=1), encoding="utf-8")

@@ -124,6 +124,15 @@ class Lexicon:
                     row["clusters"][c["id"]] += 1
         return out
 
+    def entity_counts(self, titles: list) -> dict:
+        """{entity id: number of these headlines that name it}. Ids come in a fixed order, so the same
+        input always gives the same result."""
+        count = {}
+        for title in titles:
+            for ent_id in sorted(self.ent_phrases.keys(tokens(title))):
+                count[ent_id] = count.get(ent_id, 0) + 1
+        return count
+
     def leaderboard(self, clusters: list, since: datetime, size: int = 8, min_n: int = 2) -> dict:
         """{'person': [...], 'topic': [...]}, each row: id, name{bn,en}, n, stories, cluster_ids."""
         by_id = {c["id"]: c for c in clusters}
