@@ -52,5 +52,8 @@
     "rape"
   ],
   "fb_graph_version": "v25.0",
-  "social_candidates": 8
+  "social_candidates": 8,
+  "social_max_hashtags": 5,
+  "social_summary_chars": 170,
+  "social_credit_outlets": 3
 }
