@@ -892,7 +892,7 @@ class SocialTests(unittest.TestCase):
     def setUpClass(cls):
         from datetime import datetime
         cls.NOW = datetime.fromisoformat("2026-12-24T09:00:00+00:00")
-        cls.cfg = json.loads((ROOT / "config.json").read_text(encoding="utf-8"))
+        cls.cfg = {**json.loads((ROOT / "config.json").read_text(encoding="utf-8")), "social_min_gap_minutes": 50, "social_max_per_day": 10}  # pinned so tuning config.json does not break the tests
         cls.tz = timezone(__import__("datetime").timedelta(hours=6))
 
     def story(self, n=5, title="বড় একটি খবর", lang="bn", age_min=30, first_min=60, url="https://a.example/1", **kw):
