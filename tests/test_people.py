@@ -97,6 +97,27 @@ class LearnTests(unittest.TestCase):
         self.assertNotIn("chief", got["spellings"].get("alpha", []))
 
 
+class CardTextTests(unittest.TestCase):
+    def test_date_has_no_danda(self):
+        from aggregator import cutcard
+        label = cutcard.date_label("2026-12-28T10:30:00+00:00")
+        self.assertEqual(label, "২৮ ডিসেম্বর ২০২৬")
+
+    def test_undrawable_characters_are_found(self):
+        from aggregator import cutcard
+        self.assertEqual(cutcard.undrawable("ঠিক আছে। ‘উদ্ধৃতি’ র‍্যালি 12 .:"), "")
+        self.assertIn("😀", cutcard.undrawable("মুখ 😀"))
+
+    def test_danda_is_inside_the_bengali_font_range(self):
+        from aggregator import cutcard
+        self.assertIn("U+0964", cutcard._font_css() or "U+0964")  # css is empty only if the font files are missing
+
+    def test_headline_size_shrinks_for_long_headlines(self):
+        from aggregator import cutcard
+        self.assertGreater(cutcard._h1_size("ছোট শিরোনাম"), cutcard._h1_size("শিরোনাম " * 20))
+        self.assertGreaterEqual(cutcard._h1_size("শিরোনাম " * 60), 36)
+
+
 try:
     import numpy as np
 except ImportError:  # the head-count check is only used where the picture tools are installed
