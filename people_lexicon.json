@@ -1,0 +1,25 @@
+{
+  "_note": "Known people. 'bn' = how the headline writes the name. 'keys' = how photo file names and captions spell it in English letters. A key like 'asif+nazrul' needs both words. Add a person here and the draft cards start using their photos. Keep 'bn' names specific: a common word like 'জয়' (victory) must never be a name on its own.",
+  "people": [
+    {"id": "sheikh-hasina", "bn": ["শেখ হাসিনা", "হাসিনা"], "keys": ["hasina"]},
+    {"id": "tarique-rahman", "bn": ["তারেক রহমান", "তারেক"], "keys": ["tarique", "tareq", "tarek", "tarik", "tarak"]},
+    {"id": "khaleda-zia", "bn": ["খালেদা জিয়া", "খালেদা"], "keys": ["khaleda"]},
+    {"id": "ziaur-rahman", "bn": ["জিয়াউর রহমান"], "keys": ["ziaur"]},
+    {"id": "muhammad-yunus", "bn": ["ইউনূস"], "keys": ["yunus", "younus", "yunous"]},
+    {"id": "asm-abdur-rab", "bn": ["আ স ম আবদুর রব", "আবদুর রব"], "keys": ["rob", "rab", "abdur+rab", "abdur+rob"]},
+    {"id": "obaidul-quader", "bn": ["ওবায়দুল কাদের"], "keys": ["obaidul", "quader", "kader"]},
+    {"id": "narendra-modi", "bn": ["মোদি"], "keys": ["modi"]},
+    {"id": "donald-trump", "bn": ["ট্রাম্প"], "keys": ["trump"]},
+    {"id": "mirza-fakhrul", "bn": ["ফখরুল"], "keys": ["fakhrul"]},
+    {"id": "shafiqur-rahman", "bn": ["শফিকুর রহমান"], "keys": ["shafiqur", "shofiqur"]},
+    {"id": "nahid-islam", "bn": ["নাহিদ ইসলাম"], "keys": ["nahid"]},
+    {"id": "asif-nazrul", "bn": ["আসিফ নজরুল"], "keys": ["asif+nazrul"]},
+    {"id": "sajeeb-wazed-joy", "bn": ["সজীব ওয়াজেদ জয়"], "keys": ["sajeeb", "sajib+joy"]},
+    {"id": "sheikh-rehana", "bn": ["শেখ রেহানা"], "keys": ["rehana"]},
+    {"id": "salman-f-rahman", "bn": ["সালমান এফ রহমান"], "keys": ["salman"]},
+    {"id": "sheikh-mujib", "bn": ["শেখ মুজিব", "বঙ্গবন্ধু"], "keys": ["mujib"]},
+    {"id": "anisul-huq", "bn": ["আনিসুল হক"], "keys": ["anisul"]},
+    {"id": "zubaida-rahman", "bn": ["জুবাইদা"], "keys": ["zubaida", "zubaidah"]},
+    {"id": "hasanul-haq-inu", "bn": ["হাসানুল হক ইনু"], "keys": ["inu"]}
+  ]
+}
