@@ -1,0 +1,83 @@
+name: cutout-card-drafts
+
+# Makes DRAFT cut-out cards (person in front, scene behind) for the biggest stories that name a known person.
+# It never posts to Facebook and never touches the website. Drafts and a report go to the "draft-cards" branch.
+
+on:
+  schedule:
+    - cron: "40 */3 * * *"      # every 3 hours (UTC)
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "aggregator/people.py"
+      - "aggregator/cutcard.py"
+      - "people_lexicon.json"
+      - "config.json"
+      - "social/scenes/**"
+      - ".github/workflows/cards-draft.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cards-draft
+  cancel-in-progress: true
+
+jobs:
+  draft:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: write           # needed to save the draft-cards branch
+    steps:
+      - name: Get the code
+        uses: actions/checkout@v6
+
+      - name: Get saved data
+        uses: actions/checkout@v6
+        with:
+          ref: data
+          path: data
+          persist-credentials: false
+        continue-on-error: true
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run tests
+        run: python -m unittest discover -s tests -t . -p "test_*.py"
+
+      - name: Remember the cut-out model between runs
+        uses: actions/cache@v4
+        with:
+          path: ~/.u2net
+          key: u2net-human-seg-v1
+
+      - name: Install picture tools
+        run: pip install "rembg[cpu]" opencv-python-headless pillow numpy
+
+      - name: Make the drafts
+        id: make
+        run: python -m aggregator.cutcard draft --data data --out draft_out
+        continue-on-error: true
+
+      - name: Write a note if the run failed
+        if: steps.make.outcome == 'failure'
+        run: |
+          mkdir -p draft_out
+          printf '# The draft run failed\n\nLook at the run log in the Actions tab.\n' > draft_out/report.md
+
+      - name: Save drafts and report (one commit, no history growth)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/save_drafts.sh "https://github.com/${GITHUB_REPOSITORY}.git" draft_out
+
+      - name: Keep the drafts as a download too
+        uses: actions/upload-artifact@v4
+        with:
+          name: drafts
+          path: draft_out
+          retention-days: 3
+          if-no-files-found: ignore
