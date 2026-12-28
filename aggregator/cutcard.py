@@ -64,7 +64,7 @@ def outlet_names() -> dict:
 def date_label(iso: str) -> str:
     tz = timezone(timedelta(hours=6))
     d = datetime.fromisoformat(iso).astimezone(tz) if iso else datetime.now(tz)
-    return f"{str(d.day).translate(ASCII_TO_BN)} {BN_MONTHS[d.month - 1]}। {str(d.year).translate(ASCII_TO_BN)}"
+    return f"{str(d.day).translate(ASCII_TO_BN)} {BN_MONTHS[d.month - 1]} {str(d.year).translate(ASCII_TO_BN)}"
 
 
 # ---------------------------------------------------------------- captions (read only when the file names are not enough)
@@ -232,7 +232,7 @@ html,body{width:1080px;height:1350px;background:#000;overflow:hidden;font-family
  filter:drop-shadow(0 26px 36px rgba(0,0,0,.6));-webkit-mask-image:linear-gradient(#000 78%,transparent 100%);mask-image:linear-gradient(#000 78%,transparent 100%)}
 .date{position:absolute;left:46px;top:46px;color:#fff;font-size:24px;font-weight:500}
 .credit{position:absolute;right:40px;top:44px;color:#fff;font-size:15px;writing-mode:vertical-rl;opacity:.92}
-h1{position:absolute;left:60px;right:60px;top:104px;height:190px;text-align:center;color:#fff;font-weight:700;line-height:1.42;
+h1{position:absolute;left:60px;right:60px;top:84px;height:222px;text-align:center;color:#fff;font-weight:700;line-height:1.42;
  display:flex;align-items:center;justify-content:center;text-wrap:balance}
 h1 span{display:block}
 h1 em{font-style:normal;color:#ffc46b}
@@ -243,9 +243,42 @@ h1 em{font-style:normal;color:#ffc46b}
 """
 
 
+def _font_css() -> str:
+    """The same embedded fonts as the other cards, but the Bengali file also answers for the danda (।, U+0964).
+    social.py stops the Bengali range at U+0980, so a danda fell back to a system font. On a computer with no
+    Bengali font (the GitHub runner) that showed as an empty box."""
+    faces = []
+    for sub, rng in (("bengali", "U+0964-0965,U+0980-09FF,U+200C-200D,U+25CC"), ("latin", "U+0000-00FF,U+2000-206F")):
+        for weight in (500, 700):
+            f = social.FONT_DIR / f"noto-sans-bengali-{sub}-{weight}-normal.woff2"
+            if f.exists():
+                b64 = base64.b64encode(f.read_bytes()).decode()
+                faces.append(f"@font-face{{font-family:'BB';font-weight:{weight};unicode-range:{rng};"
+                             f"src:url(data:font/woff2;base64,{b64}) format('woff2');}}")
+    return "".join(faces)
+
+
+# Characters the embedded fonts can draw. Anything else would turn into a box on a computer without that font.
+DRAWABLE = ((0x20, 0xFF), (0x2000, 0x206F), (0x0964, 0x0965), (0x0980, 0x09FF), (0x200C, 0x200D), (0x25CC, 0x25CC))
+
+
+def undrawable(text: str) -> str:
+    """The characters of `text` the card fonts cannot draw ('' when all are fine)."""
+    bad = {ch for ch in text if ch not in "\n\t" and not any(a <= ord(ch) <= b for a, b in DRAWABLE)}
+    return "".join(sorted(bad))
+
+
 def _h1_size(title: str) -> int:
+    """The biggest size at which the headline fits in three lines (about 960 px wide, 222 px tall)."""
     n = len(title)
-    return 70 if n <= 40 else 62 if n <= 62 else 54 if n <= 86 else 48 if n <= 110 else 42
+    for size in (70, 64, 58, 52, 46, 42, 38):
+        lines = -(-int(n * size * 0.45) // 940)
+        if lines * size * 1.42 <= 222:
+            return size
+    return 36
+
+
+ARREST_WORDS = ["গ্রেপ্তার", "গ্রেফতার", "আটক", "ধরা পড়", "কারাগার", "রিমান্ড", "অভিযুক্ত"]
 
 
 def highlight(title: str, name: str) -> str:
@@ -265,7 +298,7 @@ def cut_card_html(title: str, name: str, date: str, credit: str, site: str, pers
     cred = f"ছবি: {credit} · গ্রাফিক: {brand}" if credit else f"গ্রাফিক: {brand}"
     tag = '<div class="tag">ড্রাফট</div>' if draft else ""
     return (
-        f'<!doctype html><html lang="bn"><head><meta charset="utf-8"><style>{social._font_css()}{CUT_CSS}</style></head><body><div class="card">'
+        f'<!doctype html><html lang="bn"><head><meta charset="utf-8"><style>{_font_css()}{CUT_CSS}</style></head><body><div class="card">'
         f'<img class="scene" src="data:image/jpeg;base64,{b64(scene_jpg)}"><div class="dots"></div><div class="fadetop"></div>'
         f'<div class="glow"></div><div class="fadebot"></div><img class="person" src="data:image/png;base64,{b64(person_png)}">'
         f'<div class="date">{e(date)}</div><div class="credit">{e(cred)}</div>'
@@ -360,6 +393,10 @@ def draft(args) -> int:
                 report["skipped"].append({**short, "why": res["why"]})
             continue
         person = res["person"]
+        bad = undrawable(c["title"])
+        if bad:
+            report["skipped"].append({**short, "person": person["id"], "why": f"headline has characters the card font cannot draw: {bad!r}"})
+            continue
         photo = pick_photo(res["photos"], ua, social.fetch_image)
         if not photo:
             report["skipped"].append({**short, "why": "none of the confirmed photos could be downloaded sharp enough"})
@@ -381,7 +418,12 @@ def draft(args) -> int:
         except Exception as exc:
             report["skipped"].append({**short, "person": person["id"], "why": f"card could not be drawn: {exc}"})
             continue
-        report["made"].append({**short, "card": name, "person": person["id"], "confirmed_by": res["outlets"],
+        warnings = []
+        if any(w in c["title"] for w in ARREST_WORDS):
+            warnings.append("arrest word in the headline: check who is arrested before using this card")
+        if undrawable(names.get(photo[2], photo[2])):
+            warnings.append("outlet name has characters the font cannot draw")
+        report["made"].append({**short, "warnings": warnings, "card": name, "person": person["id"], "confirmed_by": res["outlets"],
                                "evidence": [f"{p['outlet']} ({p['how']}): {p['url']}" for p in res["photos"]],
                                "person_photo": f"{photo[2]} ← {photo[1]}", "scene": f"{sc['topic']} · {sc['from']} · {sc.get('url') or sc.get('path')}"})
     _write_report(out, report)
@@ -395,7 +437,7 @@ def _write_report(out: Path, rep: dict) -> None:
     for p in rep["problems"]:
         lines.append(f"PROBLEM: {p}")
     for m in rep["made"]:
-        lines += ["", f"## {m['title']}", f"- card: {m['card']} · person: {m['person']} · confirmed by: {', '.join(m['confirmed_by'])}",
+        lines += ["", f"## {m['title']}"] + [f"- REVIEW: {w}" for w in m.get("warnings", [])] + [f"- card: {m['card']} · person: {m['person']} · confirmed by: {', '.join(m['confirmed_by'])}",
                   f"- person photo: {m['person_photo']}", f"- scene: {m['scene']}"] + [f"- evidence: {x}" for x in m["evidence"]]
     lines += ["", "# Skipped"]
     for s in rep["skipped"]:
