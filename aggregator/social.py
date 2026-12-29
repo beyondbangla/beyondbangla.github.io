@@ -247,7 +247,7 @@ def choose(clusters: list, now: datetime, cfg: dict, state: dict, tz) -> tuple:
 
 def _font_css() -> str:
     faces = []
-    for sub, rng in (("bengali", "U+0980-09FF,U+200C-200D,U+25CC"), ("latin", "U+0000-00FF,U+2000-206F")):
+    for sub, rng in (("bengali", "U+0964-0965,U+0980-09FF,U+200C-200D,U+25CC"), ("latin", "U+0000-00FF,U+2000-206F")):
         for weight in (500, 700):
             p = FONT_DIR / f"noto-sans-bengali-{sub}-{weight}-normal.woff2"
             if p.exists():
@@ -451,13 +451,17 @@ def caption(c: dict, ctx, lexicon, cfg: dict) -> str:
 
 
 def make_cards(candidates: list, ctx, lexicon, direct_ids: set, meta: dict, now: datetime, cfg: dict,
-               out_dir: Path, fetch_meta=None, get_image=None, render=None) -> tuple:
+               out_dir: Path, fetch_meta=None, get_image=None, render=None, designer=None) -> tuple:
     """Make cards for the first stories that have a sharp, usable photo.
     Returns (queue entries, number of stories skipped). The queue is also written to out_dir/queue.json.
 
     A story with no usable photo is skipped, never posted without one. `get_image(url, user_agent)` and
     `render(page, path)` can be replaced in tests. Without `get_image` or `render` (offline test mode)
-    nothing is made."""
+    nothing is made.
+
+    `designer` (see cutcard.Designer) gives the post the new look: a cut-out card when a known person is
+    confirmed by two outlets, otherwise the story's own photo under the black headline band. If it fails or is
+    missing, the plain card below is used, so the post never depends on it."""
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     for old in out_dir.glob("*.png"):
@@ -474,29 +478,50 @@ def make_cards(candidates: list, ctx, lexicon, direct_ids: set, meta: dict, now:
         if get_image is None or render is None:
             skipped += 1
             continue
-        photo, credit, photo_url, n = None, "", "", 0
-        for url, outlet in photo_candidates(c, direct_ids, meta, now, ua, fetch_meta, budget):
-            if n >= tries:
-                break
-            if GENERIC_IMG.search(url) or url in generic:
-                continue  # a logo or stand-in picture, not a photo of the story
-            n += 1
-            try:
-                got = get_image(url, ua)
-            except Exception:
-                got = None
-            if got:
-                photo, credit, photo_url = got, ctx.outlet_name(outlet), url
-                break
-        if not photo:
+        if designer is not None and not designer.drawable(c["title"]):
+            print(f"Skipped {c['id']}: the headline has a character the card font cannot draw", file=sys.stderr)
             skipped += 1
             continue
         local = datetime.fromisoformat(c["latest"]).astimezone(ctx.tz)
         date_label = f"{ctx.n(local.day)} {ctx.t['months'][local.month - 1]} {ctx.n(local.year)}"
-        page = card_html(
-            c["title"], lexicon.category_name(c.get("cat", "national"), ctx.ui), credit, date_label,
-            ctx.site_url.replace("https://", "").replace("http://", ""), photo, c["lang"], cfg.get("site_name", "Beyond Bangla"),
-        )
+        page, design, photo, credit, photo_url = None, "classic", None, "", ""
+        if designer is not None:
+            try:
+                got = designer.cutout(c)
+            except Exception as exc:
+                print(f"Cut-out design failed for {c['id']}: {exc}", file=sys.stderr)
+                got = None
+            if got:
+                page, design, credit, photo_url = got["page"], "cutout", got["credit"], got["photo_url"]
+        if page is None:
+            n = 0
+            for url, outlet in photo_candidates(c, direct_ids, meta, now, ua, fetch_meta, budget):
+                if n >= tries:
+                    break
+                if GENERIC_IMG.search(url) or url in generic:
+                    continue  # a logo or stand-in picture, not a photo of the story
+                n += 1
+                try:
+                    got = get_image(url, ua)
+                except Exception:
+                    got = None
+                if got:
+                    photo, credit, photo_url = got, ctx.outlet_name(outlet), url
+                    break
+            if not photo:
+                skipped += 1
+                continue
+            if designer is not None:
+                try:
+                    page, design = designer.band(c, photo, credit), "band"
+                except Exception as exc:
+                    print(f"Band design failed for {c['id']}: {exc}", file=sys.stderr)
+                    page = None
+            if page is None:
+                page = card_html(
+                    c["title"], lexicon.category_name(c.get("cat", "national"), ctx.ui), credit, date_label,
+                    ctx.site_url.replace("https://", "").replace("http://", ""), photo, c["lang"], cfg.get("site_name", "Beyond Bangla"),
+                )
         name = f"{c['id']}.png"
         try:
             render(page, out_dir / name)
@@ -506,7 +531,7 @@ def make_cards(candidates: list, ctx, lexicon, direct_ids: set, meta: dict, now:
             continue
         story_url = f"{ctx.site_url}/story/{c['id']}.html"
         queue.append({
-            "id": c["id"], "title": c["title"], "n": c["n_outlets"], "lang": c["lang"], "card": name,
+            "id": c["id"], "title": c["title"], "n": c["n_outlets"], "lang": c["lang"], "card": name, "design": design,
             "photo_credit": credit, "photo_url": photo_url, "caption": caption(c, ctx, lexicon, cfg), "comment": story_url,
             "urls": [a["url"] for a in c["articles"]], "story_url": story_url,
         })

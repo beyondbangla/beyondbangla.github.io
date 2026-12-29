@@ -17,7 +17,7 @@ import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from . import lead, polls, render, social, topics, trending
+from . import cutcard, lead, polls, render, social, topics, trending
 from .cluster import group
 from .feeds import fetch_all, load_json
 
@@ -236,6 +236,13 @@ def main(argv=None) -> int:
     # A story without a sharp, usable photo gets no card.
     chrome = "" if args.fixtures else social.find_chrome()
     skipped = 0
+    designer = None
+    if not args.fixtures and cfg.get("card_design", "band") != "classic":
+        try:
+            designer = cutcard.Designer(cfg, clusters)
+            print("Card design: new" + ("" if designer.can_cut else " (cut-out tools missing: photo-under-band cards only)"))
+        except Exception as exc:  # the plain card is used when the new design cannot start
+            print(f"New card design not available: {exc}", file=sys.stderr)
     try:
         queue, skipped = social.make_cards(
             chosen, ctx, lexicon, direct_ids, meta, now, cfg,
@@ -243,6 +250,7 @@ def main(argv=None) -> int:
             None if args.fixtures else lead.fetch_meta,
             None if args.fixtures else social.fetch_image,
             (lambda page, path: social.render_png(page, path, chrome)) if chrome else None,
+            designer,
         )
     except Exception as exc:  # cards are a bonus: they must never stop the site from being built
         print(f"Cards failed: {exc}", file=sys.stderr)

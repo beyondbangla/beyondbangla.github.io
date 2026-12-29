@@ -348,10 +348,125 @@ def pick_scene(cands: list, ua: str, get_image, prep=prep_scene):
     return None, None
 
 
+def _libs_ok() -> bool:
+    try:
+        import cv2, numpy, PIL, rembg  # noqa: F401
+    except ImportError:
+        return False
+    return True
+
+
+def make_cutout(c: dict, clusters: list, lex: list, cfg: dict, names: dict, budget: dict, get_image=None,
+                read_caps=None, refuse_arrest: bool = False, draft: bool = True) -> dict:
+    """Try to make the cut-out card page for one story.
+    {"ok": True, "page", "person", "outlets", "credit", "photo_url", ...} or {"ok": False, "why", "quiet"}.
+    "quiet" is True when the headline simply names no known person (not worth a line in a report).
+    "cut_tried" says whether the slow cut-out step was reached."""
+    get_image = get_image or social.fetch_image
+    read_caps = read_caps or read_captions
+    ua = cfg["user_agent"]
+    need = int(cfg.get("cutout_confirm_outlets", 2))
+    res = people.confirm(c, lex, need)
+    if not res["ok"] and res.get("person"):
+        caps = read_caps(c, ua, budget)
+        if caps:
+            res = people.confirm(c, lex, need, caps)
+    if not res["ok"]:
+        return {"ok": False, "why": res["why"], "quiet": "no known person" in res["why"], "cut_tried": False}
+    person = res["person"]
+    fail = lambda why, tried=False: {"ok": False, "why": why, "person": person["id"], "quiet": False, "cut_tried": tried}
+    if refuse_arrest and any(w in c["title"] for w in ARREST_WORDS):
+        return fail("arrest word in the headline: the card keeps the plain design")
+    bad = undrawable(c["title"])
+    if bad:
+        return fail(f"headline has characters the card font cannot draw: {bad!r}")
+    photo = pick_photo(res["photos"], ua, get_image)
+    if not photo:
+        return {"ok": False, "why": "none of the confirmed photos could be downloaded sharp enough", "quiet": False, "cut_tried": False}
+    cut, why = cut_person(photo[0])
+    if not cut:
+        return fail("cut-out refused: " + why, True)
+    scene, sc = pick_scene(people.scene_candidates(c, clusters, lex, person), ua, get_image)
+    if not scene:
+        return fail("no scene picture found", True)
+    credit = names.get(photo[2], photo[2])
+    page = cut_card_html(c["title"], people.name_in_title(c["title"], person), date_label(c.get("latest", "")), credit,
+                         cfg["site_url"].replace("https://", "").rstrip("/"), cut, scene, cfg.get("site_name", "Beyond Bangla"), draft=draft)
+    warnings = []
+    if any(w in c["title"] for w in ARREST_WORDS):
+        warnings.append("arrest word in the headline: check who is arrested before using this card")
+    if undrawable(credit):
+        warnings.append("outlet name has characters the font cannot draw")
+    return {"ok": True, "page": page, "person": person["id"], "outlets": res["outlets"], "credit": credit, "photo_url": photo[1],
+            "photo_outlet": photo[2], "warnings": warnings, "cut_tried": True,
+            "evidence": [f"{p['outlet']} ({p['how']}): {p['url']}" for p in res["photos"]],
+            "scene": f"{sc['topic']} · {sc['from']} · {sc.get('url') or sc.get('path')}"}
+
+
+def band_card_html(title: str, date: str, credit: str, site: str, photo: tuple, brand: str = "Beyond Bangla") -> str:
+    """The same look as the cut-out card, for a story with no confirmed person: the story's own photo under
+    the black headline band. `photo` is (bytes, kind) as `social.fetch_image` returns it."""
+    e = html.escape
+    data, kind = photo
+    src = f"data:{social.MIME[kind]};base64,{base64.b64encode(data).decode()}"
+    cred = f"ছবি: {credit}" if credit else ""
+    return (
+        f'<!doctype html><html lang="bn"><head><meta charset="utf-8"><style>{_font_css()}{CUT_CSS}{BAND_CSS}</style></head><body><div class="card">'
+        f'<img class="scene band" src="{src}"><div class="dots band"></div><div class="fadetop"></div><div class="fadebot"></div>'
+        f'<div class="date">{e(date)}</div><div class="credit">{e(cred)}</div>'
+        f'<h1 style="font-size:{_h1_size(title)}px"><span>{highlight(title, "")}</span></h1>'
+        f'<div class="logo">{social.logo_svg()}<span>{e(brand)}</span></div><div class="url">{e(site)}</div></div></body></html>'
+    )
+
+
+BAND_CSS = """
+.scene.band{top:250px;height:1100px;object-position:50% 35%;filter:grayscale(.12) contrast(1.08) brightness(.9)}
+.dots.band{top:250px;height:1100px;background-image:radial-gradient(circle,rgba(0,0,0,.32) 1px,transparent 1.5px)}
+.scene.band~.fadetop{top:250px;height:300px}
+"""
+
+
+class Designer:
+    """What `social.make_cards` asks for the new post design: a cut-out card when a known person is confirmed,
+    otherwise the story's own photo under the black headline band. Anything that goes wrong returns None,
+    and the caller then falls back to the plain card, so a post never fails because of the design."""
+
+    def __init__(self, cfg: dict, clusters: list, names: dict = None, get_image=None, can_cut: bool = None):
+        self.cfg = cfg
+        self.clusters = [c for c in clusters if c.get("lang") == "bn"]
+        self.lex = people.load_lexicon()
+        learned = people.learn(self.clusters, self.lex)
+        people.apply_spellings(self.lex, learned["spellings"])
+        self.names = outlet_names() if names is None else names
+        self.get_image = get_image or social.fetch_image
+        self.budget = {"left": int(cfg.get("social_page_fetch", 12))}
+        self.cuts_left = int(cfg.get("cutout_tries_per_run", 2))
+        self.can_cut = (_libs_ok() and bool(cfg.get("cutout_post", True))) if can_cut is None else can_cut
+        self.site = cfg["site_url"].replace("https://", "").rstrip("/")
+        self.brand = cfg.get("site_name", "Beyond Bangla")
+
+    def drawable(self, title: str) -> bool:
+        return not undrawable(title)
+
+    def cutout(self, c: dict):
+        if not self.can_cut or self.cuts_left <= 0:
+            return None
+        r = make_cutout(c, self.clusters, self.lex, self.cfg, self.names, self.budget, self.get_image, refuse_arrest=True, draft=False)
+        if r.get("cut_tried"):
+            self.cuts_left -= 1
+        if not r["ok"]:
+            if not r.get("quiet"):
+                print(f"Cut-out card not used for {c['id']}: {r['why']}")
+            return None
+        return r
+
+    def band(self, c: dict, photo: tuple, credit: str) -> str:
+        return band_card_html(c["title"], date_label(c.get("latest", "")), credit, self.site, photo, self.brand)
+
+
 def draft(args) -> int:
     cfg = json.loads((ROOT / "config.json").read_text(encoding="utf-8"))
     ua = cfg["user_agent"]
-    need = int(cfg.get("cutout_confirm_outlets", 2))
     want = int(cfg.get("cutout_max_drafts", 6))
     min_out = int(cfg.get("social_min_outlets", 4))
     out = Path(args.out)
@@ -365,10 +480,8 @@ def draft(args) -> int:
     names = outlet_names()
     budget = {"left": int(cfg.get("social_page_fetch", 12))}
     report = {"made": [], "skipped": [], "learned": learned, "problems": []}
-    try:
-        import cv2, numpy, PIL, rembg  # noqa: F401
-    except ImportError as exc:
-        report["problems"].append(f"missing library: {exc}")
+    if not _libs_ok():
+        report["problems"].append("missing library: cv2, numpy, PIL or rembg")
         _write_report(out, report)
         return 0
     chrome_ok = bool(social.find_chrome())
@@ -383,49 +496,19 @@ def draft(args) -> int:
         if any(w in c["title"] for w in skip_words):
             report["skipped"].append({**short, "why": "skip-word in headline"})
             continue
-        res = people.confirm(c, lex, need)
-        if not res["ok"] and res.get("person"):
-            caps = read_captions(c, ua, budget)
-            if caps:
-                res = people.confirm(c, lex, need, caps)
-        if not res["ok"]:
-            if "no known person" not in res["why"]:
-                report["skipped"].append({**short, "why": res["why"]})
+        r = make_cutout(c, clusters, lex, cfg, names, budget)
+        if not r["ok"]:
+            if not r.get("quiet"):
+                report["skipped"].append({**short, "why": r["why"]})
             continue
-        person = res["person"]
-        bad = undrawable(c["title"])
-        if bad:
-            report["skipped"].append({**short, "person": person["id"], "why": f"headline has characters the card font cannot draw: {bad!r}"})
-            continue
-        photo = pick_photo(res["photos"], ua, social.fetch_image)
-        if not photo:
-            report["skipped"].append({**short, "why": "none of the confirmed photos could be downloaded sharp enough"})
-            continue
-        cut, why = cut_person(photo[0])
-        if not cut:
-            report["skipped"].append({**short, "person": person["id"], "why": "cut-out refused: " + why})
-            continue
-        scene, sc = pick_scene(people.scene_candidates(c, clusters, lex, person), ua, social.fetch_image)
-        if not scene:
-            report["skipped"].append({**short, "person": person["id"], "why": "no scene picture found"})
-            continue
-        page = cut_card_html(c["title"], people.name_in_title(c["title"], person), date_label(c.get("latest", "")),
-                             names.get(photo[2], photo[2]), cfg["site_url"].replace("https://", "").rstrip("/"), cut, scene,
-                             cfg.get("site_name", "Beyond Bangla"))
         name = f"{c['id']}.png"
         try:
-            social.render_png(page, out / name)
+            social.render_png(r["page"], out / name)
         except Exception as exc:
-            report["skipped"].append({**short, "person": person["id"], "why": f"card could not be drawn: {exc}"})
+            report["skipped"].append({**short, "person": r["person"], "why": f"card could not be drawn: {exc}"})
             continue
-        warnings = []
-        if any(w in c["title"] for w in ARREST_WORDS):
-            warnings.append("arrest word in the headline: check who is arrested before using this card")
-        if undrawable(names.get(photo[2], photo[2])):
-            warnings.append("outlet name has characters the font cannot draw")
-        report["made"].append({**short, "warnings": warnings, "card": name, "person": person["id"], "confirmed_by": res["outlets"],
-                               "evidence": [f"{p['outlet']} ({p['how']}): {p['url']}" for p in res["photos"]],
-                               "person_photo": f"{photo[2]} ← {photo[1]}", "scene": f"{sc['topic']} · {sc['from']} · {sc.get('url') or sc.get('path')}"})
+        report["made"].append({**short, "warnings": r["warnings"], "card": name, "person": r["person"], "confirmed_by": r["outlets"],
+                               "evidence": r["evidence"], "person_photo": f"{r['photo_outlet']} ← {r['photo_url']}", "scene": r["scene"]})
     _write_report(out, report)
     return 0
 
