@@ -10,7 +10,8 @@ How it works
    and hashtags (#BeyondBangla always). The link to the story page on this site goes in the first comment. Nothing is posted unless FB_PAGE_ID and FB_PAGE_TOKEN are set. Without them the step
    is a dry run: it only says what it would post.
 
-Limits (all in config.json): a minimum number of outlets, a maximum age, a gap between posts, a daily cap.
+Limits (all in config.json): a minimum number of outlets, a maximum age, a gap between posts, a daily cap,
+and the hours of the day when posting is allowed (social_start_time and social_end_time, Dhaka time).
 A story that was posted once is never posted again, even if more outlets join it later.
 """
 import argparse
@@ -196,8 +197,33 @@ def write_state(data_dir: Path, state: dict, now: datetime) -> None:
     path.write_text(json.dumps(state, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
 
 
+def _minutes(text) -> int:
+    """'06:30' -> 390, '24:00' -> 1440. -1 when the text is missing or not a time."""
+    m = re.fullmatch(r"\s*(\d{1,2}):(\d{2})\s*", str(text or ""))
+    if not m:
+        return -1
+    h, mi = int(m.group(1)), int(m.group(2))
+    return h * 60 + mi if (h < 24 and mi < 60) or (h == 24 and mi == 0) else -1
+
+
+def outside_hours(now: datetime, cfg: dict, tz) -> str:
+    """Empty string inside the posting hours (config: social_start_time, social_end_time, Dhaka time), else the reason.
+    Without both settings, or with a wrong one, posting is allowed at any hour."""
+    start, end = _minutes(cfg.get("social_start_time")), _minutes(cfg.get("social_end_time"))
+    if start < 0 or end < 0 or start >= end:
+        return ""
+    local = now.astimezone(tz)
+    at = local.hour * 60 + local.minute
+    if start <= at < end:
+        return ""
+    return f"outside posting hours ({cfg['social_start_time']} to {cfg['social_end_time']})"
+
+
 def may_post_now(state: dict, now: datetime, cfg: dict, tz) -> str:
     """Empty string when a post is allowed now, otherwise the reason it is not."""
+    off = outside_hours(now, cfg, tz)
+    if off:
+        return off
     posted = state.get("posted", [])
     if posted:
         last = max(datetime.fromisoformat(p["t"]) for p in posted)
