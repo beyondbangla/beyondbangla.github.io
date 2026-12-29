@@ -25,6 +25,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unicodedata
 import urllib.error
 import urllib.parse
@@ -613,8 +614,8 @@ class FBError(Exception):
         self.status, self.code = status, code
 
 
-def _graph(url: str, body: bytes, headers: dict, token: str, timeout: int) -> dict:
-    req = urllib.request.Request(url, data=body, headers=headers, method="POST")
+def _graph(url: str, body, headers: dict, token: str, timeout: int, method: str = "POST") -> dict:
+    req = urllib.request.Request(url, data=body, headers=headers, method=method)
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             return json.loads(resp.read().decode("utf-8"))
@@ -655,6 +656,76 @@ def post_comment(post_id: str, token: str, text: str, version: str = "v25.0", ti
     )
 
 
+def _get(path: str, params: dict, token: str, version: str, timeout: int = 60) -> dict:
+    """A read call to the Graph API. The token is masked in any error text."""
+    query = urllib.parse.urlencode({**params, "access_token": token})
+    return _graph(f"https://graph.facebook.com/{version}/{path}?{query}", None, {}, token, timeout, method="GET")
+
+
+def instagram_id(page_id: str, token: str, version: str = "v25.0", timeout: int = 60) -> str:
+    """The id of the Instagram account linked to the Page, or ''."""
+    res = _get(page_id, {"fields": "instagram_business_account"}, token, version, timeout)
+    return str((res.get("instagram_business_account") or {}).get("id") or "")
+
+
+def photo_source(photo_id: str, token: str, version: str = "v25.0", timeout: int = 60) -> str:
+    """The public address of a photo already on Facebook (its largest size). Instagram fetches the picture from an address."""
+    res = _get(photo_id, {"fields": "images"}, token, version, timeout)
+    images = [i for i in res.get("images") or [] if i.get("source")]
+    if not images:
+        return ""
+    return max(images, key=lambda i: int(i.get("width") or 0) * int(i.get("height") or 0))["source"]
+
+
+def instagram_publish(ig_id: str, token: str, image_url: str, text: str, version: str = "v25.0", timeout: int = 60,
+                      tries: int = 10, pause: float = 3.0, sleep=time.sleep) -> dict:
+    """Post one picture to an Instagram professional account: make the media, wait until it is ready, publish it."""
+    form = {"Content-Type": "application/x-www-form-urlencoded"}
+    made = _graph(
+        f"https://graph.facebook.com/{version}/{ig_id}/media",
+        urllib.parse.urlencode({"image_url": image_url, "caption": text, "access_token": token}).encode("utf-8"),
+        form, token, timeout,
+    )
+    container = str(made.get("id") or "")
+    if not container:
+        raise FBError(0, "Instagram gave no media id")
+    for _ in range(tries):
+        status = _get(container, {"fields": "status_code"}, token, version, timeout).get("status_code", "")
+        if status == "FINISHED":
+            break
+        if status in ("ERROR", "EXPIRED"):
+            raise FBError(0, f"Instagram could not take the picture ({status})")
+        sleep(pause)
+    else:
+        raise FBError(0, "Instagram was still preparing the picture")
+    return _graph(
+        f"https://graph.facebook.com/{version}/{ig_id}/media_publish",
+        urllib.parse.urlencode({"creation_id": container, "access_token": token}).encode("utf-8"),
+        form, token, timeout,
+    )
+
+
+def post_instagram(page_id: str, token: str, photo_id: str, text: str, version: str = "v25.0", ig_id: str = "") -> dict:
+    """Post the picture that is already on the Facebook Page to the Instagram account linked to it.
+    Returns {'ig_id': the account id, 'media': the new Instagram post id}."""
+    ig_id = ig_id or instagram_id(page_id, token, version)
+    if not ig_id:
+        raise FBError(0, "no Instagram account is linked to this Page")
+    url = photo_source(photo_id, token, version)
+    if not url:
+        raise FBError(0, "could not get the picture's address from Facebook")
+    res = instagram_publish(ig_id, token, url, text, version)
+    return {"ig_id": ig_id, "media": str(res.get("id", ""))}
+
+
+def ig_caption(text: str, cfg: dict) -> str:
+    """The Facebook caption for Instagram: links in comments are not clickable there, so the pointer names the site instead."""
+    site = str(cfg.get("site_url", "")).replace("https://", "").replace("http://", "").rstrip("/")
+    if not site:
+        return text
+    return text.replace("বিস্তারিত কমেন্টে।", f"বিস্তারিত: {site}").replace("Details in the first comment.", f"Details: {site}")
+
+
 def _hint(exc: "FBError") -> str:
     if exc.code == 190:
         return " (the token is expired or wrong: make a new one)"
@@ -663,8 +734,18 @@ def _hint(exc: "FBError") -> str:
     return ""
 
 
+def _ig_hint(exc: "FBError") -> str:
+    if exc.code in (10, 100, 190, 200, 283):
+        return " (the token needs the permissions instagram_basic and instagram_content_publish: make a new token with them)"
+    return ""
+
+
+def _transient(exc: "FBError") -> bool:
+    return exc.status == 0 or exc.status >= 500
+
+
 def post_queue(queue_dir: Path, data_dir: Path, now: datetime, cfg: dict, env: dict,
-               poster=post_photo, commenter=post_comment) -> dict:
+               poster=post_photo, commenter=post_comment, ig_poster=None) -> dict:
     """Post what the build queued. Returns a summary dict. Never raises for a Facebook problem."""
     queue_dir = Path(queue_dir)
     try:
@@ -676,7 +757,7 @@ def post_queue(queue_dir: Path, data_dir: Path, now: datetime, cfg: dict, env: d
     version = cfg.get("fb_graph_version", "v25.0")
     page_id, token = env.get("FB_PAGE_ID", "").strip(), env.get("FB_PAGE_TOKEN", "").strip()
     live = bool(page_id and token)
-    out = {"queued": len(queue), "posted": [], "mode": "live" if live else "dry run", "note": ""}
+    out = {"queued": len(queue), "posted": [], "mode": "live" if live else "dry run", "note": "", "ig": ""}
     changed = False
 
     # A post whose link comment failed earlier gets another try, for up to a day.
@@ -690,6 +771,23 @@ def post_queue(queue_dir: Path, data_dir: Path, now: datetime, cfg: dict, env: d
                 except FBError as exc:
                     out["note"] = f"Facebook refused the link comment: {exc}{_hint(exc)}"
                     break
+
+    # A picture that Instagram could not take for a passing reason (network, Instagram's own trouble) gets up to two more tries within 3 hours.
+    if live and ig_poster:
+        for p in state["posted"]:
+            if p.get("ig_pending") and p.get("photo") and now - datetime.fromisoformat(p["t"]) < timedelta(hours=3):
+                try:
+                    r = ig_poster(page_id, token, p["photo"], p["ig_text"], version, state.get("ig_id", ""))
+                    p.update(ig=r["media"], ig_pending=False)
+                    state["ig_id"] = r["ig_id"]
+                    out["ig"] = f"posted a late one (Instagram id {r['media']})"
+                except FBError as exc:
+                    p["ig_tries"] = int(p.get("ig_tries", 1)) + 1
+                    if not _transient(exc) or p["ig_tries"] >= 3:
+                        p["ig_pending"] = False
+                    out["ig"] = f"Instagram refused: {exc}{_ig_hint(exc)}"
+                changed = True
+                break
 
     def done():
         if changed:
@@ -725,6 +823,21 @@ def post_queue(queue_dir: Path, data_dir: Path, now: datetime, cfg: dict, env: d
     except FBError as exc:
         rec["link_pending"] = True  # tried again on the next run
         out["note"] = f"posted, but the link comment failed: {exc}{_hint(exc)}"
+    if ig_poster:
+        photo = str(res.get("id") or "")
+        text = ig_caption(q["caption"], cfg)
+        if not photo:
+            out["ig"] = "Instagram skipped: Facebook gave no photo id"
+        else:
+            try:
+                r = ig_poster(page_id, token, photo, text, version, state.get("ig_id", ""))
+                rec["ig"] = r["media"]
+                state["ig_id"] = r["ig_id"]
+                out["ig"] = f"posted (Instagram id {r['media']})"
+            except FBError as exc:
+                out["ig"] = f"Instagram refused: {exc}{_ig_hint(exc)}"
+                if _transient(exc):
+                    rec.update(ig_pending=True, ig_tries=1, photo=photo, ig_text=text)
     return done()
 
 
@@ -736,16 +849,21 @@ def main(argv=None) -> int:
     ap.add_argument("--config", default=str(ROOT / "config.json"))
     args = ap.parse_args(argv)
     cfg = json.loads(Path(args.config).read_text(encoding="utf-8"))
-    res = post_queue(Path(args.queue), Path(args.data), datetime.now(timezone.utc), cfg, os.environ)
+    res = post_queue(Path(args.queue), Path(args.data), datetime.now(timezone.utc), cfg, os.environ,
+                     ig_poster=post_instagram if cfg.get("instagram", True) else None)
     lines = [f"Facebook: {res['mode']}; queued {res['queued']}; posted {len(res['posted'])}" + (f"; {res['note']}" if res["note"] else "")]
     for p in res["posted"]:
         lines.append(f"- posted {p['id']}: {p['title']} (Facebook id {p['fb']})")
+    if res["ig"]:
+        lines.append(f"Instagram: {res['ig']}")
     print("\n".join(lines))
     if os.environ.get("GITHUB_STEP_SUMMARY"):
         with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as fh:
             fh.write("\n### Facebook\n\n" + "\n".join(lines) + "\n")
     if "refused" in res["note"] or "failed" in res["note"]:
         print(f"::warning::{res['note']}")
+    if "refused" in res["ig"]:
+        print(f"::warning::{res['ig']}")
     if os.environ.get("GITHUB_OUTPUT"):
         with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
             fh.write(f"posted={'true' if res['posted'] else 'false'}\n")
