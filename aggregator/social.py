@@ -469,12 +469,14 @@ def _cut(text: str, limit: int) -> str:
 
 
 def summary_line(c: dict, cfg: dict) -> str:
-    """A short line from a publisher's own summary (the description in its RSS feed), or ''.
+    """A few lines from a publisher's own summary (the description in its RSS feed), or ''.
+    Of all the usable summaries of the story the fullest one is taken (whole sentences, up to `social_summary_chars`).
     A summary that only repeats the headline, or holds a word from the skip list, is not used."""
-    limit = int(cfg.get("social_summary_chars", 170))
+    limit = int(cfg.get("social_summary_chars", 300))
     skip = [w.lower() for w in cfg.get("social_skip_words", DEFAULT_SKIP_WORDS)]
     strip = "।,.:;!?\"'“”‘’()-\u2013\u2014"
     title_words = {w.strip(strip) for w in c["title"].split()} - {""}
+    best = ""
     for a in c["articles"]:
         desc = " ".join(str(a.get("desc") or "").split())
         if not desc or any(w in desc.lower() for w in skip):
@@ -482,29 +484,29 @@ def summary_line(c: dict, cfg: dict) -> str:
         words = {w.strip(strip) for w in desc.split()}
         if title_words and len(title_words & words) / len(title_words) >= 0.8:
             continue  # it repeats the headline
-        return _cut(desc, limit)
-    return ""
+        cut = _cut(desc, limit)
+        if len(cut) > len(best):
+            best = cut
+    return best
 
 
 def caption(c: dict, ctx, lexicon, cfg: dict) -> str:
-    """The post text: the headline, a short summary when a publisher gave one, the sources, and hashtags.
-    Each part is its own paragraph. The link to the story page goes in the first comment, not here."""
+    """The post text: the headline, a few lines of summary when a publisher gave one, a pointer to the comment, and hashtags.
+    Each part is its own paragraph. No outlet is named here. The link to the story page (which lists the outlets) goes in
+    the first comment, not here."""
     bn = c.get("lang", "bn") == "bn"
     parts = [c["title"]]
     summary = summary_line(c, cfg)
     if summary:
         parts.append(summary)
-    names = []
-    for oid in c.get("outlets") or [a["outlet"] for a in c["articles"]]:
-        name = ctx.outlet_name(oid)
-        if name and name not in names:
-            names.append(name)
-    names = names[: int(cfg.get("social_credit_outlets", 3))]
-    if names:
-        joined = ", ".join(names)
-        parts.append(f"সূত্র: {joined}। বিস্তারিত ও মূল লিংক কমেন্টে।" if bn else f"Sources: {joined}. Links in the first comment.")
+    parts.append("বিস্তারিত কমেন্টে।" if bn else "Details in the first comment.")
     parts.append(" ".join(hashtags(c, lexicon, cfg)))
     return "\n\n".join(parts)
+
+
+def comment_text(c: dict, story_url: str) -> str:
+    """The first comment: the word for 'details' and the link to the story page."""
+    return f"বিস্তারিত: {story_url}" if c.get("lang", "bn") == "bn" else f"Details: {story_url}"
 
 
 def make_cards(candidates: list, ctx, lexicon, direct_ids: set, meta: dict, now: datetime, cfg: dict,
@@ -595,7 +597,7 @@ def make_cards(candidates: list, ctx, lexicon, direct_ids: set, meta: dict, now:
         story_url = f"{ctx.site_url}/story/{c['id']}.html"
         queue.append({
             "id": c["id"], "title": c["title"], "n": c["n_outlets"], "lang": c["lang"], "card": name, "design": design,
-            "photo_credit": credit, "photo_url": photo_url, "caption": caption(c, ctx, lexicon, cfg), "comment": story_url,
+            "photo_credit": credit, "photo_url": photo_url, "caption": caption(c, ctx, lexicon, cfg), "comment": comment_text(c, story_url),
             "urls": [a["url"] for a in c["articles"]], "story_url": story_url,
         })
     (out_dir / "queue.json").write_text(json.dumps(queue, ensure_ascii=False, indent=1), encoding="utf-8")
