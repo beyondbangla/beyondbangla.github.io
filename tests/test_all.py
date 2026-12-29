@@ -1295,6 +1295,124 @@ class SocialTests(unittest.TestCase):
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 
+    def _queue_with_caption(self, tmp, caption):
+        qd = self.queue_dir(tmp)
+        q = json.loads((qd / "queue.json").read_text(encoding="utf-8"))
+        q[0]["caption"] = caption
+        (qd / "queue.json").write_text(json.dumps(q, ensure_ascii=False), encoding="utf-8")
+        return qd
+
+    def test_it_also_posts_the_picture_to_instagram_and_names_the_site_instead_of_the_comment(self):
+        from aggregator import social
+        tmp = Path(tempfile.mkdtemp())
+        try:
+            seen = []
+
+            def fake(*a, **k):
+                return {"id": "photo1", "post_id": "99_1"}
+
+            def ig(page_id, token, photo_id, text, version, ig_id):
+                seen.append((page_id, token, photo_id, text, ig_id))
+                return {"ig_id": "17841", "media": "m1"}
+
+            qd = self._queue_with_caption(tmp, "শিরোনাম\n\nবিস্তারিত কমেন্টে।\n\n#BeyondBangla")
+            res = social.post_queue(qd, tmp / "d", self.NOW, self.cfg, self.ENV, fake, lambda *a, **k: {"id": "c"}, ig)
+            self.assertEqual(seen[0][:3], ("99", "tok", "photo1"))
+            self.assertIn("বিস্তারিত: beyondbangla.github.io", seen[0][3])
+            self.assertNotIn("কমেন্টে", seen[0][3])
+            self.assertTrue(res["ig"].startswith("posted"))
+            state = social.read_state(tmp / "d")
+            self.assertEqual((state["posted"][0]["ig"], state["ig_id"]), ("m1", "17841"))
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_an_instagram_refusal_leaves_the_facebook_post_alone_and_names_the_permissions(self):
+        from aggregator import social
+        tmp = Path(tempfile.mkdtemp())
+        try:
+            def refuse(*a, **k):
+                raise social.FBError(400, "(#10) Application does not have permission for this action", 10)
+
+            res = social.post_queue(self.queue_dir(tmp), tmp / "d", self.NOW, self.cfg, self.ENV,
+                                    lambda *a, **k: {"id": "p", "post_id": "99_1"}, lambda *a, **k: {"id": "c"}, refuse)
+            self.assertEqual(len(res["posted"]), 1)
+            self.assertIn("Instagram refused", res["ig"])
+            self.assertIn("instagram_content_publish", res["ig"])
+            rec = social.read_state(tmp / "d")["posted"][0]
+            self.assertNotIn("ig", rec)
+            self.assertFalse(rec.get("ig_pending"))
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_a_passing_instagram_problem_is_tried_again_on_the_next_run(self):
+        from datetime import timedelta
+        from aggregator import social
+        tmp = Path(tempfile.mkdtemp())
+        try:
+            def down(*a, **k):
+                raise social.FBError(0, "network problem: timed out")
+
+            qd = self.queue_dir(tmp)
+            social.post_queue(qd, tmp / "d", self.NOW, self.cfg, self.ENV,
+                              lambda *a, **k: {"id": "p9", "post_id": "99_1"}, lambda *a, **k: {"id": "c"}, down)
+            self.assertTrue(social.read_state(tmp / "d")["posted"][0]["ig_pending"])
+            got = []
+
+            def ok(page_id, token, photo_id, text, version, ig_id):
+                got.append((photo_id, text))
+                return {"ig_id": "17841", "media": "m2"}
+
+            later = social.post_queue(qd, tmp / "d", self.NOW + timedelta(minutes=30), self.cfg, self.ENV,
+                                      lambda *a, **k: {"id": "x"}, lambda *a, **k: {"id": "c"}, ig_poster=ok)
+            self.assertEqual(got, [("p9", "T")])
+            rec = social.read_state(tmp / "d")["posted"][0]
+            self.assertEqual((rec["ig"], rec["ig_pending"]), ("m2", False))
+            self.assertEqual(later["posted"], [])
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_instagram_calls_go_in_order_and_wait_until_the_picture_is_ready(self):
+        import io
+        import urllib.request
+        from unittest import mock
+        from urllib.parse import parse_qs, urlsplit
+        from aggregator import social
+        calls, states = [], iter(["IN_PROGRESS", "FINISHED"])
+
+        class Resp(io.BytesIO):
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+        def fake(req, timeout=0):
+            calls.append((req.get_method(), req.full_url, req.data))
+            path = urlsplit(req.full_url).path
+            if path.endswith("/media_publish"):
+                return Resp(b'{"id":"m9"}')
+            if path.endswith("/17841/media"):
+                return Resp(b'{"id":"c1"}')
+            if path.endswith("/c1"):
+                return Resp(('{"status_code":"%s"}' % next(states)).encode())
+            if path.endswith("/photo1"):
+                return Resp(b'{"images":[{"width":720,"height":900,"source":"https://cdn/small.jpg"},{"width":1080,"height":1350,"source":"https://cdn/big.jpg"}]}')
+            return Resp(b'{"instagram_business_account":{"id":"17841"}}')
+
+        with mock.patch.object(urllib.request, "urlopen", fake):
+            self.assertEqual(social.instagram_id("99", "SECRET"), "17841")
+            self.assertEqual(social.photo_source("photo1", "SECRET"), "https://cdn/big.jpg")
+            out = social.instagram_publish("17841", "SECRET", "https://cdn/big.jpg", "লেখা", sleep=lambda s: None)
+        self.assertEqual(out["id"], "m9")
+        made = [c for c in calls if c[1].endswith("/17841/media")][0]
+        form = parse_qs(made[2].decode("utf-8"))
+        self.assertEqual((form["image_url"], form["caption"]), (["https://cdn/big.jpg"], ["লেখা"]))
+        self.assertNotIn("SECRET", made[1])
+        gets = [c for c in calls if c[0] == "GET"]
+        self.assertTrue(all("access_token=SECRET" in c[1] for c in gets))  # reads carry the token in the address, as the Graph API expects
+        order = [urlsplit(c[1]).path.rsplit("/", 1)[-1] for c in calls]
+        self.assertEqual(order, ["99", "photo1", "media", "c1", "c1", "media_publish"])
+
     def test_graph_calls_send_the_token_in_the_body_and_hide_it_in_errors(self):
         import io
         import urllib.error
