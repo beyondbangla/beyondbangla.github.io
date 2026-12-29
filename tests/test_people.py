@@ -304,6 +304,63 @@ class DesignTests(unittest.TestCase):
         self.assertTrue(d.drawable("বড় খবর। ঠিক আছে"))
 
 
+class PostingHoursTests(unittest.TestCase):
+    """Posting only between social_start_time and social_end_time, Dhaka time (UTC+6)."""
+
+    def setUp(self):
+        from datetime import timedelta, timezone
+        self.tz = timezone(timedelta(hours=6))
+        self.utc = timezone.utc
+        self.cfg = {"social_start_time": "06:30", "social_end_time": "24:00", "social_min_gap_minutes": 60, "social_max_per_day": 16}
+
+    def at(self, hh, mm):
+        from datetime import datetime
+        return datetime(2026, 12, 29, hh, mm, tzinfo=self.tz).astimezone(self.utc)
+
+    def test_before_the_start_nothing_is_posted(self):
+        from aggregator import social
+        for hh, mm in ((0, 0), (0, 23), (3, 0), (6, 29)):
+            why = social.may_post_now({"posted": []}, self.at(hh, mm), self.cfg, self.tz)
+            self.assertIn("outside posting hours", why, f"{hh}:{mm}")
+
+    def test_from_the_start_to_midnight_posting_is_allowed(self):
+        from aggregator import social
+        for hh, mm in ((6, 30), (6, 31), (12, 0), (21, 15), (23, 59)):
+            self.assertEqual(social.may_post_now({"posted": []}, self.at(hh, mm), self.cfg, self.tz), "", f"{hh}:{mm}")
+
+    def test_the_clock_is_dhaka_time_not_utc(self):
+        from datetime import datetime
+        from aggregator import social
+        # 00:30 UTC is 06:30 in Dhaka: allowed. 18:30 UTC is 00:30 the next day in Dhaka: not allowed.
+        self.assertEqual(social.may_post_now({"posted": []}, datetime(2026, 12, 29, 0, 30, tzinfo=self.utc), self.cfg, self.tz), "")
+        self.assertIn("outside", social.may_post_now({"posted": []}, datetime(2026, 12, 29, 18, 30, tzinfo=self.utc), self.cfg, self.tz))
+
+    def test_without_the_settings_any_hour_is_allowed(self):
+        from aggregator import social
+        cfg = {"social_min_gap_minutes": 60, "social_max_per_day": 16}
+        self.assertEqual(social.may_post_now({"posted": []}, self.at(3, 0), cfg, self.tz), "")
+
+    def test_a_wrong_setting_is_ignored(self):
+        from aggregator import social
+        for start, end in (("six", "24:00"), ("06:30", "25:00"), ("23:00", "06:00"), ("", "")):
+            cfg = dict(self.cfg, social_start_time=start, social_end_time=end)
+            self.assertEqual(social.may_post_now({"posted": []}, self.at(3, 0), cfg, self.tz), "", f"{start}-{end}")
+
+    def test_the_gap_and_the_daily_cap_still_apply_inside_the_hours(self):
+        from aggregator import social
+        last = {"posted": [{"t": self.at(9, 0).isoformat(), "urls": []}]}
+        self.assertIn("minutes ago", social.may_post_now(last, self.at(9, 40), self.cfg, self.tz))
+        self.assertEqual(social.may_post_now(last, self.at(10, 5), self.cfg, self.tz), "")
+        full = {"posted": [{"t": self.at(7 + i // 2, 10 * (i % 2)).isoformat(), "urls": []} for i in range(16)]}
+        self.assertIn("limit 16", social.may_post_now(full, self.at(22, 0), self.cfg, self.tz))
+
+    def test_choose_gives_nothing_outside_the_hours(self):
+        from aggregator import social
+        cands, why = social.choose([], self.at(2, 0), self.cfg, {"posted": []}, self.tz)
+        self.assertEqual(cands, [])
+        self.assertIn("outside posting hours", why)
+
+
 try:
     import numpy as np
 except ImportError:  # the head-count check is only used where the picture tools are installed
