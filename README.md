@@ -56,8 +56,8 @@ Each run, the build picks the biggest fresh story that many outlets reported and
 
 After the site is live, a second job (`post`) sends the card to your Facebook Page with the Graph API.
 
-- The **caption** is the headline only.
-- The **link** to the story page on this site goes in the **first comment**, posted by the Page right after the post. If the comment fails, the next run tries again for up to a day.
+- The **caption** is the headline, a few lines of summary when an outlet gave one, the words "বিস্তারিত কমেন্টে" and hashtags. No outlet is named in the caption (the photo credit is on the card).
+- The **first comment** is "বিস্তারিত:" and the link to the story page on this site (it lists the outlets), posted by the Page right after the post. If the comment fails, the next run tries again for up to a day.
 
 Nothing is posted until you add two secrets. Without them the job only says what it would post (see the run summary, section "Facebook"). The card images of each run are also kept for 2 days as a downloadable file named `social` on the run page (Actions, open a run, Artifacts).
 
