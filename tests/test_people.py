@@ -361,6 +361,77 @@ class PostingHoursTests(unittest.TestCase):
         self.assertIn("outside posting hours", why)
 
 
+class PostingWindowTests(unittest.TestCase):
+    """social_windows: a night window and a day window, each with its own number of posts and gap (Dhaka time)."""
+
+    def setUp(self):
+        from datetime import timedelta, timezone
+        self.tz = timezone(timedelta(hours=6))
+        self.cfg = {
+            "social_min_gap_minutes": 35, "social_max_per_day": 28,
+            "social_windows": [
+                {"from": "00:00", "to": "06:00", "max": 3, "gap": 90},
+                {"from": "06:00", "to": "24:00", "max": 25, "gap": 35},
+            ],
+        }
+
+    def at(self, hh, mm):
+        from datetime import datetime
+        return datetime(2026, 12, 30, hh, mm, tzinfo=self.tz)
+
+    def posts(self, *times):
+        return {"posted": [{"t": self.at(h, m).isoformat(), "urls": []} for h, m in times]}
+
+    def may(self, state, hh, mm, cfg=None):
+        from aggregator import social
+        return social.may_post_now(state, self.at(hh, mm), cfg or self.cfg, self.tz)
+
+    def test_night_allows_three_posts_then_stops(self):
+        self.assertEqual(self.may(self.posts(), 0, 10), "")
+        self.assertEqual(self.may(self.posts((0, 10)), 2, 0), "")
+        self.assertEqual(self.may(self.posts((0, 10), (2, 0)), 4, 0), "")
+        self.assertIn("limit 3", self.may(self.posts((0, 10), (2, 0), (4, 0)), 5, 50))
+
+    def test_night_gap_is_ninety_minutes(self):
+        self.assertIn("90 minutes", self.may(self.posts((0, 30)), 1, 30))
+        self.assertEqual(self.may(self.posts((0, 30)), 2, 5), "")
+
+    def test_day_gap_is_thirty_five_minutes(self):
+        self.assertIn("35 minutes", self.may(self.posts((9, 0)), 9, 30))
+        self.assertEqual(self.may(self.posts((9, 0)), 9, 40), "")
+
+    def test_the_day_stops_at_its_own_limit(self):
+        day = [(6 + i * 18 // 25, (i * 43) % 60) for i in range(25)]
+        self.assertIn("limit 25", self.may(self.posts(*day), 23, 50))
+        self.assertEqual(self.may(self.posts(*day[:24]), 23, 50), "")
+
+    def test_night_posts_do_not_use_up_the_day(self):
+        st = self.posts((0, 10), (2, 0), (4, 0), (8, 0), (9, 0))
+        self.assertEqual(self.may(st, 12, 0), "")
+
+    def test_six_oclock_belongs_to_the_day_window(self):
+        day_only = dict(self.cfg, social_windows=[{"from": "06:00", "to": "24:00"}])
+        self.assertIn("outside", self.may(self.posts(), 5, 59, day_only))
+        self.assertEqual(self.may(self.posts(), 6, 0, day_only), "")
+        self.assertEqual(self.may(self.posts((5, 0)), 6, 0), "")
+        self.assertIn("35 minutes", self.may(self.posts((5, 40)), 6, 5))
+
+    def test_a_gap_between_windows_means_no_posting(self):
+        cfg = dict(self.cfg, social_windows=[{"from": "06:00", "to": "12:00"}, {"from": "14:00", "to": "24:00"}])
+        self.assertIn("outside posting hours", self.may(self.posts(), 12, 30, cfg))
+        self.assertEqual(self.may(self.posts(), 14, 0, cfg), "")
+
+    def test_wrong_windows_are_ignored_and_the_old_start_and_end_apply(self):
+        cfg = {"social_min_gap_minutes": 35, "social_max_per_day": 28, "social_start_time": "06:30", "social_end_time": "24:00",
+               "social_windows": [{"from": "x", "to": "y"}, {"from": "10:00", "to": "09:00"}, "nonsense", {"to": "12:00"}]}
+        self.assertIn("outside posting hours", self.may(self.posts(), 3, 0, cfg))
+        self.assertEqual(self.may(self.posts(), 7, 0, cfg), "")
+
+    def test_the_overall_daily_limit_still_applies(self):
+        cfg = dict(self.cfg, social_max_per_day=4)
+        self.assertIn("limit 4", self.may(self.posts((0, 10), (2, 0), (4, 0), (8, 0)), 12, 0, cfg))
+
+
 try:
     import numpy as np
 except ImportError:  # the head-count check is only used where the picture tools are installed
