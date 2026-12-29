@@ -57,5 +57,8 @@
   "social_summary_chars": 170,
   "social_credit_outlets": 3,
   "cutout_confirm_outlets": 2,
-  "cutout_max_drafts": 6
+  "cutout_max_drafts": 6,
+  "card_design": "band",
+  "cutout_post": true,
+  "cutout_tries_per_run": 2
 }
