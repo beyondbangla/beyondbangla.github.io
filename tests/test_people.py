@@ -140,6 +140,11 @@ class FakeDesigner:
     def drawable(self, title):
         return self.ok
 
+    padded_urls = ()
+
+    def padded(self, photo):
+        return photo[0] in self.padded_urls
+
     def cutout(self, c):
         if self.cut_raises:
             raise RuntimeError("model missing")
@@ -208,6 +213,55 @@ class DesignTests(unittest.TestCase):
     def test_without_a_designer_the_plain_card_is_used(self):
         q, skipped, pages = self.run_cards(None)
         self.assertEqual(q[0]["design"], "classic")
+
+    def run_two_photos(self, designer, first, second):
+        import shutil
+        import tempfile
+        from pathlib import Path
+        tmp = Path(tempfile.mkdtemp())
+        c = self.story()
+        c["articles"][0]["img"] = "https://img.example/a.jpg"
+        c["articles"][1]["img"] = "https://img.example/b.jpg"
+        pics = {"a.jpg": first, "b.jpg": second}
+        pages = []
+        try:
+            q, skipped = self.social.make_cards([c], self.ctx, self.lex, {f"o{i}" for i in range(12)}, {}, self.NOW, self.cfg, tmp,
+                                                None, lambda url, ua: (pics[url.rsplit("/", 1)[1]], "png"), lambda page, path: pages.append(page), designer)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+        return q, pages
+
+    def test_a_photo_with_dark_side_bars_is_passed_over_for_the_next_one(self):
+        d = FakeDesigner()
+        d.padded_urls = (b"padded",)
+        q, pages = self.run_two_photos(d, b"padded", _tiny_png())
+        self.assertEqual((q[0]["design"], q[0]["photo_url"]), ("band", "https://img.example/b.jpg"))
+
+    def test_when_every_photo_has_dark_side_bars_the_plain_card_uses_the_first(self):
+        d = FakeDesigner()
+        d.padded_urls = (b"padded", b"padded2")
+        q, pages = self.run_two_photos(d, b"padded", b"padded2")
+        self.assertEqual((q[0]["design"], q[0]["photo_url"]), ("classic", "https://img.example/a.jpg"))
+
+    def test_padded_sides_sees_black_bars_and_not_a_full_photo(self):
+        try:
+            from PIL import Image
+        except ImportError:
+            self.skipTest("pillow not installed")
+        import io
+        from aggregator import cutcard
+
+        def png(im):
+            b = io.BytesIO()
+            im.save(b, "PNG")
+            return b.getvalue()
+
+        busy = Image.effect_noise((300, 200), 60).convert("L")
+        bars = Image.new("L", (300, 200), 0)
+        bars.paste(busy.crop((60, 0, 240, 200)), (60, 0))
+        self.assertTrue(cutcard.padded_sides(png(bars)))
+        self.assertFalse(cutcard.padded_sides(png(busy)))
+        self.assertFalse(cutcard.padded_sides(b"not a picture"))
 
     def test_a_headline_the_font_cannot_draw_is_skipped(self):
         q, skipped, pages = self.run_cards(FakeDesigner(drawable=False))
