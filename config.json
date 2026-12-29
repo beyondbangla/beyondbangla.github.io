@@ -35,10 +35,12 @@
   "social_max_age_hours": 3,
   "social_max_story_hours": 12,
   "social_max_per_run": 1,
-  "social_min_gap_minutes": 60,
-  "social_max_per_day": 16,
-  "social_start_time": "06:30",
-  "social_end_time": "24:00",
+  "social_min_gap_minutes": 35,
+  "social_max_per_day": 28,
+  "social_windows": [
+    {"from": "00:00", "to": "06:00", "max": 3, "gap": 90},
+    {"from": "06:00", "to": "24:00", "max": 25, "gap": 35}
+  ],
   "social_page_fetch": 12,
   "social_photo_tries": 3,
   "social_categories": [],
