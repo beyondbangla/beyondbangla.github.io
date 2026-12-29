@@ -1038,17 +1038,32 @@ class SocialTests(unittest.TestCase):
         lex = topics.Lexicon.load(ROOT / "lexicon.json")
         return social.caption(c, ctx, lex, cfg)
 
-    def test_the_caption_has_headline_sources_and_hashtags_but_no_link(self):
+    def test_the_caption_has_headline_a_pointer_to_the_comment_and_hashtags_but_no_outlet_or_link(self):
         c = self.story(n=12, title="একটি খবর")
-        paras = self.caption_for(c).split("\n\n")
+        text = self.caption_for(c)
+        paras = text.split("\n\n")
         self.assertEqual(paras[0], "একটি খবর")
-        self.assertEqual(len(paras), 3)                       # no summary: headline, sources, hashtags
-        self.assertIn("Paper 0, Paper 1, Paper 2", paras[1])
-        self.assertNotIn("Paper 3", paras[1])                 # three outlets at most
-        self.assertIn("কমেন্টে", paras[1])
-        self.assertNotIn("http", self.caption_for(c))
+        self.assertEqual(len(paras), 3)                       # no summary: headline, pointer, hashtags
+        self.assertEqual(paras[1], "বিস্তারিত কমেন্টে।")
+        self.assertNotIn("Paper", text)                       # no outlet is named in the caption
+        self.assertNotIn("সূত্র", text)
+        self.assertNotIn("http", text)
         self.assertNotIn("12", paras[1])                      # no outlet count
         self.assertTrue(paras[2].startswith("#BeyondBangla"))
+
+    def test_the_fullest_publisher_summary_is_used_and_no_outlet_is_named(self):
+        c = self.story(n=4, title="একটি খবর")
+        c["articles"][0]["desc"] = "ছোট একটি বাক্য এখানে।"
+        c["articles"][2]["desc"] = "প্রথম বাক্য এখানে। দ্বিতীয় বাক্য এখানে। তৃতীয় বাক্য এখানে।"
+        paras = self.caption_for(c).split("\n\n")
+        self.assertEqual(paras[1], "প্রথম বাক্য এখানে। দ্বিতীয় বাক্য এখানে। তৃতীয় বাক্য এখানে।")
+        self.assertEqual(paras[2], "বিস্তারিত কমেন্টে।")
+        self.assertNotIn("Paper", "\n".join(paras))
+
+    def test_the_first_comment_says_details_and_holds_the_link(self):
+        from aggregator import social
+        self.assertEqual(social.comment_text({"lang": "bn"}, "https://x.example/story/a.html"), "বিস্তারিত: https://x.example/story/a.html")
+        self.assertEqual(social.comment_text({"lang": "en"}, "https://x.example/story/a.html"), "Details: https://x.example/story/a.html")
 
     def test_a_publisher_summary_becomes_the_second_paragraph(self):
         c = self.story(n=4, title="একটি খবর")
@@ -1129,7 +1144,7 @@ class SocialTests(unittest.TestCase):
             self.assertEqual(q[0]["photo_credit"], "Paper 0")
             self.assertTrue(q[0]["caption"].startswith(c["title"] + "\n\n"))
             self.assertIn("#BeyondBangla", q[0]["caption"])
-            self.assertEqual(q[0]["comment"], f"{self.cfg['site_url']}/story/{c['id']}.html")
+            self.assertEqual(q[0]["comment"], f"বিস্তারিত: {self.cfg['site_url']}/story/{c['id']}.html")
             self.assertIn("data:image/png", made[0][0])
             self.assertEqual(json.loads((tmp / "queue.json").read_text(encoding="utf-8"))[0]["id"], c["id"])
         finally:
