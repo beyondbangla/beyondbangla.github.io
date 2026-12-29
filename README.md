@@ -78,7 +78,7 @@ Nothing is posted until you add two secrets. Without them the job only says what
 **Setting it up once (about 15 minutes)**
 
 1. Make a Meta developer app (developers.facebook.com, type "Other" or "Business", use case "Manage everything on your Page"). Add yourself as admin. Keep it in development mode: a Page you manage yourself needs no app review.
-2. In the Graph API Explorer pick your app and your Page. Ask for the permissions `pages_show_list`, `pages_manage_posts`, `pages_read_engagement` and `pages_manage_engagement` (the last one lets the Page write the link comment).
+2. In the Graph API Explorer pick your app and your Page. Ask for the permissions `pages_show_list`, `pages_manage_posts`, `pages_read_engagement` and `pages_manage_engagement` (the last one lets the Page write the link comment). To post to Instagram too, also ask for `instagram_basic` and `instagram_content_publish`.
 3. Make a long-lived Page access token. Get a long-lived user token with the "Access Token Debugger" (Extend), then call `/me/accounts` with it. The `access_token` shown next to your Page is the Page token. It does not expire while you stay an admin and the app stays active. The same call shows the Page `id`.
 4. In GitHub: Settings, Secrets and variables, Actions, New repository secret. Add `FB_PAGE_ID` (the Page id) and `FB_PAGE_TOKEN` (the Page token). Never put the token in a file in the repository.
 5. Run the workflow once by hand (Actions, build-and-deploy, Run workflow). The "Facebook" part of the summary says `live` and shows the post.
@@ -91,7 +91,12 @@ If Facebook refuses (for example the token expired), the run shows a yellow warn
 2. In Settings, Pages, enter the domain under "Custom domain" and follow GitHub's DNS hints.
 3. Run the workflow once. Cards and comment links use the new address from then on.
 
-Instagram is not wired in. It needs a Business or Creator account linked to the Page and a JPEG at a public address.
+**Instagram.** Every card that goes to the Page is also posted to the Instagram account linked to that Page. The account must be a Business or Creator account. The bot finds it from the Page id, so there is no new secret. The token needs `instagram_basic` and `instagram_content_publish` (see step 2). Make a new Page token with them and replace `FB_PAGE_TOKEN`.
+
+- Instagram takes the picture from an address, so the bot uses the address of the photo it just posted on Facebook.
+- Links are not clickable on Instagram, so the caption says `বিস্তারিত: beyondbangla.github.io` instead of "details in the comment".
+- If Instagram refuses, the Facebook post still stands. The run summary shows an "Instagram:" line with the reason and, for a missing permission, which permissions to add. A passing problem (network, Instagram's own trouble) is tried again on the next runs for up to 3 hours.
+- To switch it off, set `"instagram": false` in `config.json`.
 
 ## How it works
 

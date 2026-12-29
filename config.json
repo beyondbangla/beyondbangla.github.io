@@ -57,6 +57,7 @@
   ],
   "fb_graph_version": "v25.0",
   "social_candidates": 8,
+  "instagram": true,
   "social_max_hashtags": 5,
   "social_summary_chars": 300,
   "cutout_confirm_outlets": 2,
