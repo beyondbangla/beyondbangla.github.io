@@ -11,7 +11,7 @@ How it works
    is a dry run: it only says what it would post.
 
 Limits (all in config.json): a minimum number of outlets, a maximum age, a gap between posts, a daily cap,
-and the hours of the day when posting is allowed (social_start_time and social_end_time, Dhaka time).
+and the posting windows of the day (social_windows: from, to, max posts, gap; Dhaka time).
 A story that was posted once is never posted again, even if more outlets join it later.
 """
 import argparse
@@ -206,14 +206,37 @@ def _minutes(text) -> int:
     return h * 60 + mi if (h < 24 and mi < 60) or (h == 24 and mi == 0) else -1
 
 
+def _windows(cfg: dict) -> list:
+    """The posting windows from config `social_windows`: [{"from": "06:00", "to": "24:00", "max": 25, "gap": 35}, ...].
+    Dhaka time. `max` is the number of posts allowed in that window per day, `gap` the minutes between posts.
+    A window with a wrong time is ignored."""
+    out = []
+    for w in cfg.get("social_windows") or []:
+        try:
+            a, b = _minutes(w.get("from")), _minutes(w.get("to"))
+            if a < 0 or b < 0 or a >= b:
+                continue
+            out.append({"from": a, "to": b, "name": f"{w['from']} to {w['to']}",
+                        "max": int(w["max"]) if w.get("max") is not None else None,
+                        "gap": int(w["gap"]) if w.get("gap") is not None else None})
+        except (AttributeError, KeyError, TypeError, ValueError):
+            continue
+    return out
+
+
 def outside_hours(now: datetime, cfg: dict, tz) -> str:
-    """Empty string inside the posting hours (config: social_start_time, social_end_time, Dhaka time), else the reason.
-    Without both settings, or with a wrong one, posting is allowed at any hour."""
+    """Empty string inside the posting hours, else the reason. The hours are the `social_windows`, or, in older
+    configs, one window from social_start_time to social_end_time. With neither (or a wrong setting) any hour is allowed."""
+    local = now.astimezone(tz)
+    at = local.hour * 60 + local.minute
+    wins = _windows(cfg)
+    if wins:
+        if any(w["from"] <= at < w["to"] for w in wins):
+            return ""
+        return "outside posting hours (" + ", ".join(w["name"] for w in wins) + ")"
     start, end = _minutes(cfg.get("social_start_time")), _minutes(cfg.get("social_end_time"))
     if start < 0 or end < 0 or start >= end:
         return ""
-    local = now.astimezone(tz)
-    at = local.hour * 60 + local.minute
     if start <= at < end:
         return ""
     return f"outside posting hours ({cfg['social_start_time']} to {cfg['social_end_time']})"
@@ -224,17 +247,25 @@ def may_post_now(state: dict, now: datetime, cfg: dict, tz) -> str:
     off = outside_hours(now, cfg, tz)
     if off:
         return off
+    local = now.astimezone(tz)
+    at = local.hour * 60 + local.minute
+    win = next((w for w in _windows(cfg) if w["from"] <= at < w["to"]), None)
     posted = state.get("posted", [])
     if posted:
         last = max(datetime.fromisoformat(p["t"]) for p in posted)
-        gap = int(cfg.get("social_min_gap_minutes", 50))
+        gap = win["gap"] if win and win["gap"] is not None else int(cfg.get("social_min_gap_minutes", 50))
         if now - last < timedelta(minutes=gap):
             return f"last post was less than {gap} minutes ago"
-    today = now.astimezone(tz).date()
-    n_today = sum(1 for p in posted if datetime.fromisoformat(p["t"]).astimezone(tz).date() == today)
+    today = local.date()
+    mine = [datetime.fromisoformat(p["t"]).astimezone(tz) for p in posted]
+    mine = [t for t in mine if t.date() == today]
     cap = int(cfg.get("social_max_per_day", 10))
-    if n_today >= cap:
-        return f"already {n_today} posts today (limit {cap})"
+    if len(mine) >= cap:
+        return f"already {len(mine)} posts today (limit {cap})"
+    if win and win["max"] is not None:
+        n_win = sum(1 for t in mine if win["from"] <= t.hour * 60 + t.minute < win["to"])
+        if n_win >= win["max"]:
+            return f"already {n_win} posts between {win['name']} today (limit {win['max']})"
     return ""
 
 
