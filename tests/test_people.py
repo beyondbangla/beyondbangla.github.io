@@ -118,6 +118,138 @@ class CardTextTests(unittest.TestCase):
         self.assertGreaterEqual(cutcard._h1_size("শিরোনাম " * 60), 36)
 
 
+def _tiny_png(w=1200, h=800):
+    import struct
+    import zlib
+
+    def chunk(t, d):
+        c = struct.pack(">I", len(d)) + t + d
+        return c + struct.pack(">I", zlib.crc32(t + d) & 0xFFFFFFFF)
+
+    raw = b"".join(b"\x00" + b"\x80\x80\x80" * w for _ in range(h))
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b""))
+
+
+class FakeDesigner:
+    """Stands in for cutcard.Designer, so make_cards can be tested without any picture library."""
+
+    def __init__(self, cut=None, band=True, cut_raises=False, drawable=True):
+        self.cut, self.band_ok, self.cut_raises, self.ok = cut, band, cut_raises, drawable
+
+    def drawable(self, title):
+        return self.ok
+
+    def cutout(self, c):
+        if self.cut_raises:
+            raise RuntimeError("model missing")
+        return self.cut
+
+    def band(self, c, photo, credit):
+        if not self.band_ok:
+            raise RuntimeError("band broke")
+        return f"<band {credit}>"
+
+
+class DesignTests(unittest.TestCase):
+    NOW = None
+
+    def setUp(self):
+        import json
+        from datetime import datetime
+        from pathlib import Path
+        from aggregator import render as rnd, social, topics
+        root = Path(__file__).resolve().parent.parent
+        self.cfg = json.loads((root / "config.json").read_text(encoding="utf-8"))
+        self.NOW = datetime.fromisoformat("2026-12-24T09:00:00+00:00")
+        self.ctx = rnd.Ctx(self.cfg, [{"id": f"o{i}", "name": f"Paper {i}"} for i in range(12)], self.NOW)
+        self.lex = topics.Lexicon.load(root / "lexicon.json")
+        self.social = social
+
+    def story(self, title="বড় একটি খবর"):
+        from datetime import timedelta
+        latest = (self.NOW - timedelta(minutes=30)).isoformat()
+        arts = [{"outlet": f"o{i}", "title": title, "url": f"https://a.example/1-{i}", "pub": latest, "lang": "bn"} for i in range(6)]
+        arts[0]["img"] = "https://img.example/a.jpg"
+        return {"id": "s1", "lang": "bn", "title": title, "articles": arts, "outlets": [a["outlet"] for a in arts], "n_outlets": 6,
+                "first": latest, "latest": latest, "cat": "politics"}
+
+    def run_cards(self, designer):
+        import shutil
+        import tempfile
+        from pathlib import Path
+        tmp = Path(tempfile.mkdtemp())
+        pages = []
+        try:
+            q, skipped = self.social.make_cards([self.story()], self.ctx, self.lex, {f"o{i}" for i in range(12)}, {}, self.NOW, self.cfg, tmp,
+                                                None, lambda url, ua: (_tiny_png(), "png"), lambda page, path: pages.append(page), designer)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+        return q, skipped, pages
+
+    def test_a_confirmed_person_gets_the_cutout_card(self):
+        cut = {"page": "<cutout>", "credit": "Paper 3", "photo_url": "https://img.example/p.jpg"}
+        q, skipped, pages = self.run_cards(FakeDesigner(cut=cut))
+        self.assertEqual((q[0]["design"], q[0]["photo_credit"], pages), ("cutout", "Paper 3", ["<cutout>"]))
+
+    def test_no_person_gives_the_band_card_with_the_story_photo(self):
+        q, skipped, pages = self.run_cards(FakeDesigner())
+        self.assertEqual((q[0]["design"], q[0]["photo_credit"], pages), ("band", "Paper 0", ["<band Paper 0>"]))
+
+    def test_a_cutout_that_breaks_falls_back_to_the_band_card(self):
+        q, skipped, pages = self.run_cards(FakeDesigner(cut_raises=True))
+        self.assertEqual(q[0]["design"], "band")
+
+    def test_a_band_that_breaks_falls_back_to_the_plain_card(self):
+        q, skipped, pages = self.run_cards(FakeDesigner(band=False))
+        self.assertEqual(q[0]["design"], "classic")
+        self.assertIn("data:image/png", pages[0])
+
+    def test_without_a_designer_the_plain_card_is_used(self):
+        q, skipped, pages = self.run_cards(None)
+        self.assertEqual(q[0]["design"], "classic")
+
+    def test_a_headline_the_font_cannot_draw_is_skipped(self):
+        q, skipped, pages = self.run_cards(FakeDesigner(drawable=False))
+        self.assertEqual((q, skipped), ([], 1))
+
+    def test_band_card_has_headline_credit_and_no_draft_tag(self):
+        from aggregator import cutcard
+        page = cutcard.band_card_html("বেনাপোলে নিরাপত্তা জোরদার। সীমান্তে টহল", "২৯ ডিসেম্বর ২০২৬", "ডেইলি স্টার", "beyondbangla.github.io", (_tiny_png(), "png"))
+        self.assertIn("বেনাপোলে নিরাপত্তা জোরদার। সীমান্তে টহল", page)
+        self.assertIn("ছবি: ডেইলি স্টার", page)
+        self.assertNotIn("ড্রাফট", page)
+        self.assertIn("U+0964", page)
+
+    def test_the_plain_card_font_also_answers_for_the_danda(self):
+        self.assertIn("U+0964", self.social._font_css())
+
+    def designer(self, **kw):
+        from aggregator import cutcard
+        return cutcard.Designer(self.cfg, kw.pop("clusters", []), names={}, get_image=lambda *a, **k: None, **kw)
+
+    def hasina_story(self, title):
+        arts = [{"url": f"https://x.test/{o}", "outlet": o, "img": f"https://i.test/{o}/sheikh-hasina-1.jpg"} for o in ("a", "b", "c")]
+        return {"id": "h1", "title": title, "articles": arts, "lang": "bn", "n_outlets": 3, "latest": "2026-12-29T10:00:00+00:00"}
+
+    def test_an_arrest_headline_never_gets_a_cutout(self):
+        c = self.hasina_story("শেখ হাসিনাকে হত্যার ষড়যন্ত্রের অভিযোগে অস্ত্রসহ গ্রেপ্তার ৩")
+        d = self.designer(can_cut=True, clusters=[c])
+        self.assertIsNone(d.cutout(c))
+        self.assertEqual(d.cuts_left, int(self.cfg["cutout_tries_per_run"]))  # nothing slow was tried
+
+    def test_without_the_picture_tools_there_is_no_cutout_but_a_band(self):
+        c = self.hasina_story("শেখ হাসিনা নিয়ে একটি খবর")
+        d = self.designer(can_cut=False, clusters=[c])
+        self.assertIsNone(d.cutout(c))
+        self.assertIn("শেখ হাসিনা নিয়ে একটি খবর", d.band(c, (_tiny_png(), "png"), "Paper 1"))
+
+    def test_a_headline_with_an_emoji_is_not_drawable(self):
+        d = self.designer(can_cut=False)
+        self.assertFalse(d.drawable("বড় খবর 😀"))
+        self.assertTrue(d.drawable("বড় খবর। ঠিক আছে"))
+
+
 try:
     import numpy as np
 except ImportError:  # the head-count check is only used where the picture tools are installed
