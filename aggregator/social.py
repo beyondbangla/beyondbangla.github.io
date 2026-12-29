@@ -494,9 +494,9 @@ def make_cards(candidates: list, ctx, lexicon, direct_ids: set, meta: dict, now:
             if got:
                 page, design, credit, photo_url = got["page"], "cutout", got["credit"], got["photo_url"]
         if page is None:
-            n = 0
+            n, spare = 0, None
             for url, outlet in photo_candidates(c, direct_ids, meta, now, ua, fetch_meta, budget):
-                if n >= tries:
+                if n >= tries + (2 if designer is not None else 0):
                     break
                 if GENERIC_IMG.search(url) or url in generic:
                     continue  # a logo or stand-in picture, not a photo of the story
@@ -506,12 +506,18 @@ def make_cards(candidates: list, ctx, lexicon, direct_ids: set, meta: dict, now:
                 except Exception:
                     got = None
                 if got:
+                    if designer is not None and designer.padded(got):
+                        spare = spare or (got, ctx.outlet_name(outlet), url)  # dark bars at the sides: look for a better one
+                        continue
                     photo, credit, photo_url = got, ctx.outlet_name(outlet), url
                     break
+            plain = False
+            if not photo and spare:
+                (photo, credit, photo_url), plain = spare, True  # only a padded photo exists: use the plain card, as before
             if not photo:
                 skipped += 1
                 continue
-            if designer is not None:
+            if designer is not None and not plain:
                 try:
                     page, design = designer.band(c, photo, credit), "band"
                 except Exception as exc:

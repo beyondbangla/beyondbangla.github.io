@@ -426,6 +426,29 @@ BAND_CSS = """
 """
 
 
+def padded_sides(data: bytes) -> bool:
+    """True when the picture has solid dark bars at its left and right: a portrait picture that an outlet put on a
+    wide black canvas. Under the headline band such a picture would show as a narrow strip, so it is passed over."""
+    try:
+        from PIL import Image
+        im = Image.open(io.BytesIO(data)).convert("L")
+        im.thumbnail((240, 240))
+        w, h = im.size
+        if w < 40 or h < 40:
+            return False
+        px = im.load()
+        k = max(3, int(w * 0.09))
+
+        def bar(x0, x1):
+            vals = [px[x, y] for x in range(x0, x1) for y in range(h)]
+            return sum(vals) / len(vals), max(vals) - min(vals)
+
+        (lm, lr), (rm, rr) = bar(0, k), bar(w - k, w)
+        return lm < 25 and rm < 25 and lr < 40 and rr < 40
+    except Exception:
+        return False
+
+
 class Designer:
     """What `social.make_cards` asks for the new post design: a cut-out card when a known person is confirmed,
     otherwise the story's own photo under the black headline band. Anything that goes wrong returns None,
@@ -447,6 +470,9 @@ class Designer:
 
     def drawable(self, title: str) -> bool:
         return not undrawable(title)
+
+    def padded(self, photo: tuple) -> bool:
+        return padded_sides(photo[0])
 
     def cutout(self, c: dict):
         if not self.can_cut or self.cuts_left <= 0:
