@@ -1,0 +1,84 @@
+name: reel-drafts
+
+# Makes DRAFT news reels (photo slideshow, Bangla voice, captions, credits) for the biggest stories of the day.
+# It never posts to Facebook or Instagram and never touches the website. Drafts and a report go to the "draft-reels" branch.
+
+on:
+  schedule:
+    - cron: "20 */6 * * *"      # every 6 hours (UTC)
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "aggregator/reel.py"
+      - "reel_voice.json"
+      - "social/reel/**"
+      - ".github/workflows/reels-draft.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: reels-draft
+  cancel-in-progress: true
+
+jobs:
+  draft:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write           # needed to save the draft-reels branch
+    steps:
+      - name: Get the code
+        uses: actions/checkout@v6
+
+      - name: Get saved data
+        uses: actions/checkout@v6
+        with:
+          ref: data
+          path: data
+          persist-credentials: false
+        continue-on-error: true
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install video and voice tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg
+          pip install pillow edge-tts gTTS
+
+      - name: Run tests
+        run: python -m unittest discover -s tests -t . -p "test_*.py"
+
+      - name: Make the draft reels
+        id: make
+        env:
+          AZURE_SPEECH_KEY: ${{ secrets.AZURE_SPEECH_KEY }}
+          AZURE_SPEECH_REGION: ${{ secrets.AZURE_SPEECH_REGION }}
+        run: python -m aggregator.reel draft --data data --out reel_out
+        continue-on-error: true
+
+      - name: Write a note if the run failed
+        if: steps.make.outcome == 'failure'
+        run: |
+          mkdir -p reel_out
+          printf '# The reel run failed\n\nLook at the run log in the Actions tab.\n' > reel_out/report.md
+
+      - name: Show the report
+        if: always()
+        run: cat reel_out/report.md >> "$GITHUB_STEP_SUMMARY" || true
+
+      - name: Save drafts and report (one commit, no history growth)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/save_drafts.sh "https://github.com/${GITHUB_REPOSITORY}.git" reel_out draft-reels
+
+      - name: Keep the drafts as a download too
+        uses: actions/upload-artifact@v4
+        with:
+          name: reel-drafts
+          path: reel_out
+          if-no-files-found: ignore
