@@ -256,6 +256,25 @@ class DetailTests(unittest.TestCase):
         self.assertFalse(any(x.startswith("তিনি") for x in got))                             # "he said…" leans on a missing sentence
         self.assertFalse(any("সবচেয়ে সেরা খবর" in x for x in got))                           # a site tagline is not a summary
 
+    def test_the_death_prayer_is_left_out_however_it_is_spelled_and_never_read_twice(self):
+        self.assertEqual(reel.without_dua("চিকিৎসক সিতারা বেগম মারা গেছেন ইন্না লিল্লাহি ওয়া ইন্না ইলাহি রাজিউন।"), "চিকিৎসক সিতারা বেগম মারা গেছেন।")
+        self.assertEqual(reel.without_dua("চিকিৎসক সিতারা বেগম মারা গেছেন (ইন্না লিল্লাহি ওয়া ইন্না ইলাইহি রাজিউন)।"), "চিকিৎসক সিতারা বেগম মারা গেছেন।")
+        self.assertEqual(reel.without_dua("ইন্নালিল্লাহি ওয়াইন্না ইলাইহি রাজিউন।"), "")
+        self.assertEqual(reel.without_dua("(ইন্নালিল্লাহি ওয়াইন্না ইলাইহি রাজিউন)।"), "")
+        self.assertEqual(reel.without_dua("জানাজা বাদ জোহর ঢাকায় অনুষ্ঠিত হবে।"), "জানাজা বাদ জোহর ঢাকায় অনুষ্ঠিত হবে।")
+        c = story("p", title="বীর প্রতীক ডা. সিতারা বেগম আর নেই", n=3, desc=None)
+        c["articles"][0]["desc"] = "বীর প্রতীক ডা. সিতারা বেগম যুক্তরাষ্ট্রের ওয়াশিংটনের একটি হাসপাতালে মারা গেছেন ইন্না লিল্লাহি ওয়া ইন্না ইলাহি রাজিউন।"
+        c["articles"][1]["desc"] = "ইন্নালিল্লাহি ওয়াইন্না ইলাইহি রাজিউন। মুক্তিযুদ্ধের সময় আহত যোদ্ধাদের চিকিৎসায় সিতারা বেগম অসামান্য অবদান রাখেন।"
+        got, _ = reel.summary_sentences(c, CFG, {}, NOW)
+        self.assertFalse(any("রাজিউন" in x for x in got))
+        self.assertIn("মুক্তিযুদ্ধের সময় আহত যোদ্ধাদের চিকিৎসায় সিতারা বেগম অসামান্য অবদান রাখেন।", got)
+
+    def test_a_caption_piece_never_shows_a_quote_mark_that_is_left_open(self):
+        self.assertEqual(reel.balanced("প্রতীক’ খেতাবপ্রাপ্ত নারীর"), "প্রতীক খেতাবপ্রাপ্ত নারীর")
+        self.assertEqual(reel.balanced("এক ‘বীর প্রতীক’ নারী"), "এক ‘বীর প্রতীক’ নারী")
+        cues = reel.caption_cues([{"show": "মেলাঘরের হাসপাতাল থেকে ওয়াশিংটনের শেষ শয্যা এক ‘বীর প্রতীক খেতাবপ্রাপ্ত নারীর মহাকাব্যিক জীবনের বিদায়।", "say": "x"}], [0.0], [3.0], 3.0)
+        self.assertTrue(all(t.count("‘") == t.count("’") for _, _, t in cues))
+
     def test_a_summary_cut_off_with_dots_is_not_read_to_the_end(self):
         c = story("e", title="নোয়াখালীতে শীতবস্ত্র বিতরণ", desc="নোয়াখালীতে দরিদ্র মানুষের মধ্যে শীতবস্ত্র বিতরণ করা হয়েছে। প্রধান অতিথি হিসেবে মন্ত্রী উপস্থিত ছিলেন এবং দুই শতাধিক মানুষের মাঝে খা...")
         got, _ = reel.summary_sentences(c, CFG, {}, NOW)
