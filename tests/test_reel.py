@@ -261,6 +261,7 @@ class DetailTests(unittest.TestCase):
         self.assertEqual(reel.without_dua("চিকিৎসক সিতারা বেগম মারা গেছেন (ইন্না লিল্লাহি ওয়া ইন্না ইলাইহি রাজিউন)।"), "চিকিৎসক সিতারা বেগম মারা গেছেন।")
         self.assertEqual(reel.without_dua("ইন্নালিল্লাহি ওয়াইন্না ইলাইহি রাজিউন।"), "")
         self.assertEqual(reel.without_dua("(ইন্নালিল্লাহি ওয়াইন্না ইলাইহি রাজিউন)।"), "")
+        self.assertEqual(reel.without_dua("ইন্নালিল্লাহি ও\u09dfাইন্না ইলাইহি রাজিউন।"), "")   # য় as one sign, as some feeds write it
         self.assertEqual(reel.without_dua("জানাজা বাদ জোহর ঢাকায় অনুষ্ঠিত হবে।"), "জানাজা বাদ জোহর ঢাকায় অনুষ্ঠিত হবে।")
         c = story("p", title="বীর প্রতীক ডা. সিতারা বেগম আর নেই", n=3, desc=None)
         c["articles"][0]["desc"] = "বীর প্রতীক ডা. সিতারা বেগম যুক্তরাষ্ট্রের ওয়াশিংটনের একটি হাসপাতালে মারা গেছেন ইন্না লিল্লাহি ওয়া ইন্না ইলাহি রাজিউন।"
