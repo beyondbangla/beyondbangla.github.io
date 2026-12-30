@@ -97,6 +97,39 @@ class WordTests(unittest.TestCase):
         self.assertNotIn("রাজধানীর", cap)
 
 
+class PhotoOrderTests(unittest.TestCase):
+    def cluster(self):
+        c = story("p", title="থার্টি ফার্স্ট নাইটে আতশবাজি-ফানুস নিষিদ্ধ, ১১ নির্দেশনা ডিএমপির", n=3)
+        titles = ["থার্টি ফার্স্ট নাইটে ঢাবিতে বহিরাগত প্রবেশে নিষেধাজ্ঞা",                      # a side story, and the newest
+                  "থার্টি ফার্স্ট নাইটে ডিএমপির ১১ নির্দেশনা",
+                  "থার্টি ফার্স্ট নাইটে ফানুস নিষিদ্ধ, আতশবাজি ফোটালে জেল-জরিমানা"]
+        for i, (a, t) in enumerate(zip(c["articles"], titles)):
+            a["title"], a["img"], a["pub"] = t, f"https://x.example/{i}.jpg", f"2026-12-30T0{8 - i}:00:00+00:00"
+        return c
+
+    def test_the_photo_of_the_best_matching_headline_comes_first_and_the_side_story_last(self):
+        got = reel.ranked_photos(self.cluster(), {})
+        self.assertEqual([u[-5] for u, _, _ in got], ["1", "2", "0"])  # 1 and 2 match best; 0 (the side story) is last
+        self.assertGreater(got[0][2], got[-1][2])
+
+    def test_a_weak_match_is_used_only_when_too_few_good_photos_exist(self):
+        c = self.cluster()
+        urls = []
+
+        def get_image(url, ua, max_upscale=2.0):
+            urls.append(url)
+            return (b"i" + url[-5:-4].encode(), "jpeg")
+
+        cfg = dict(CFG, reel_photo_match=0.3, reel_min_photos=2, reel_max_photos=5)
+        with mock.patch.object(reel, "ahash", side_effect=lambda d: int.from_bytes(d[-1:], "big") * 0x0101010101010101 % (1 << 64)), \
+                mock.patch.object(reel.cutcard, "padded_sides", return_value=False):
+            got = reel.pick_photos(c, cfg, get_image, NOW, {})
+            self.assertEqual(len(got), 2)       # the side story's photo is not used: two good ones are enough
+            urls.clear()
+            got = reel.pick_photos(c, dict(cfg, reel_min_photos=3), get_image, NOW, {})
+            self.assertEqual(len(got), 3)       # three are asked for, so the weak one fills in
+
+
 class TimeTests(unittest.TestCase):
     def test_the_narration_has_the_silences_and_the_right_times(self):
         with tempfile.TemporaryDirectory() as tmp:
