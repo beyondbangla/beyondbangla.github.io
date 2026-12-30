@@ -1,5 +1,5 @@
 """Draft news reels: the story's photos as a slideshow, a Bangla voice reading the headline and the publishers' summary,
-captions on the picture, the credits, the Beyond Bangla frame and an end card.
+captions on the picture, the Beyond Bangla frame and an end card with the logo.
 
    python -m aggregator.reel draft --data data --out reel_out
 
@@ -10,7 +10,7 @@ the report says so and nothing breaks.
 
 Rules kept on purpose:
   - no picture or sentence is made up: the voice reads the headline and a summary the publishers wrote;
-  - the reel says whose photos they are ("ছবি: ...") and that the voice is a computer voice ("ভয়েস: এআই");
+  - the reel carries no credit line, no "voice: AI" line and no closing sentence: it ends on the Beyond Bangla logo;
   - stories about arrests, killings and the like are left out (`reel_skip_words` in config.json);
   - a story needs enough sharp, different photos, or it is skipped.
 The layout keeps everything that matters in the middle 4:5 part of the 9:16 picture, so Instagram's crops do not cut it.
@@ -33,14 +33,15 @@ import wave
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from . import cutcard, social, topics
+from . import cutcard, lead, social, topics
 
 ROOT = Path(__file__).resolve().parent.parent
 W, H = 1080, 1920
 FPS = 30
-WIN_X, WIN_Y, WIN_W, WIN_H = 50, 618, 980, 870     # the picture window
-CAP_Y, CAP_H = 1228, 260                           # caption band: bottom of the window
-END_SECONDS = 2.7
+WIN_X, WIN_Y, WIN_W, WIN_H = 50, 618, 980, 925     # the picture window
+CAP_H = 260                                        # caption band: bottom of the window
+CAP_Y = WIN_Y + WIN_H - CAP_H
+END_SECONDS = 2.5
 FADE = 0.5                                         # cross-fade between photos
 LEAD, GAP, TAIL = 0.6, 0.35, 1.0                   # silence before, between sentences, after
 CHUNK_CHARS = 84                                   # characters per caption (three lines at most)
@@ -107,54 +108,114 @@ def end_mark(text: str) -> str:
 
 
 WEEKDAYS = "শনিবার|রবিবার|সোমবার|মঙ্গলবার|বুধবার|বৃহস্পতিবার|শুক্রবার"
-TODAY_WORD = re.compile(rf"আজ\s+({WEEKDAYS})")
+MONTHS = "জানুয়ারি|ফেব্রুয়ারি|মার্চ|এপ্রিল|মে|জুন|জুলাই|আগস্ট|সেপ্টেম্বর|অক্টোবর|নভেম্বর|ডিসেম্বর"
+TODAY_WORD = re.compile(rf"আজ\s+({WEEKDAYS}|[০-৯]+\s+(?:{MONTHS}))")
 RELATIVE = re.compile(r"(?<![\u0980-\u09FF])(আজ|আজই|আজকে|আজকের|গতকাল|আগামীকাল|কাল|পরশু|গতরাত|গতরাতে)(?![\u0980-\u09FF])")
 DHAKA = timezone(timedelta(hours=6))
 
 
-def written_today(c: dict, now) -> bool:
-    """True when the story's first article came out on today's date in Dhaka."""
-    if now is None:
-        return False
-    days = []
-    for a in c.get("articles", []):
-        try:
-            days.append(datetime.fromisoformat(str(a["pub"]).replace("Z", "+00:00")).astimezone(DHAKA).date())
-        except (KeyError, ValueError, TypeError):
-            continue
-    return bool(days) and min(days) == now.astimezone(DHAKA).date()
-
-
-def timeless(sentence: str, today: bool) -> str:
-    """A reel is watched later, so "আজ মঙ্গলবার" becomes "মঙ্গলবার". Any other "today", "yesterday" or "tomorrow" is only
-    safe on the day itself: for an older story the sentence is dropped (empty string)."""
+def timeless(sentence: str) -> str:
+    """A reel is watched later, so "আজ মঙ্গলবার" becomes "মঙ্গলবার" and "আজ ৩০ ডিসেম্বর" becomes "৩০ ডিসেম্বর". A sentence
+    with any other "today", "yesterday" or "tomorrow" is dropped (empty string): it would be wrong the next day."""
     sentence = TODAY_WORD.sub(r"\1", sentence)
-    if not today and RELATIVE.search(sentence):
-        return ""
-    return sentence
+    return "" if RELATIVE.search(sentence) else sentence
 
 
-def build_script(c: dict, cfg: dict, fixes: list, now=None) -> list:
-    """[{'show': what the caption says, 'say': what the voice reads}]: the headline, up to three sentences of the
-    publishers' summary, and a closing line. No outlet is named."""
-    c2 = dict(cfg, social_summary_chars=int(cfg.get("reel_summary_chars", 330)))
-    parts = [end_mark(c["title"].strip())]
-    summary = social.summary_line(c, c2)
-    if summary:
-        # a publisher's summary is often cut off in the feed: a sentence with no ending mark is not read
-        today = written_today(c, now)
-        got = [timeless(s, today) for s in sentences(summary, int(cfg.get("reel_summary_chars", 330)))
-               if s[-1] in TERMINAL and len(s) >= 25]
-        parts += [end_mark(s) for s in got if s]
+# A sentence from a second outlet that starts with one of these leans on the sentence before it, so it is not used.
+LEANING = {"তিনি", "তাঁর", "তার", "তাদের", "তাঁদের", "তাঁরা", "তারা", "এ", "এই", "এতে", "এর", "এসব", "এসময়", "ওই", "সেখানে", "সে",
+           "পরে", "এরপর", "তবে", "এছাড়া", "এছাড়াও", "একই", "এদিকে", "ওদিকে", "আর", "এমনকি", "অন্যদিকে"}
+
+
+def same_thing(a: set, b: set, at: float = 0.6) -> bool:
+    """True when the smaller of two word sets is mostly inside the other: the same fact said twice."""
+    return bool(a and b) and len(a & b) / min(len(a), len(b)) >= at
+
+
+def read_descriptions(c: dict, cfg: dict, meta: dict, now, ua: str, fetch=None, direct_ids=frozenset()) -> list:
+    """The publishers' own summaries of the story, best-matching headline first: feed summaries, summaries already read
+    from story pages, then (when `fetch` is given) the summary line of the pages of a few outlets that allow it.
+    Stops reading pages once there is enough text. Pages are read the way the site reads them (robots.txt respected)."""
+    head = title_words(c["title"])
+    need = int(cfg.get("reel_summary_chars", 600)) * 2
+    left = int(cfg.get("reel_page_reads", 8))
+    arts = sorted(sorted(c["articles"], key=lambda a: a["pub"], reverse=True), key=lambda a: -title_match(a, c))
+    got, asked = [], set()
+
+    def relevant(d: str) -> bool:
+        return not head or len(head & title_words(d)) / len(head) >= 0.2   # not a site tagline or an ad line
+
+    for a in arts:
+        d = " ".join(str(a.get("desc") or (meta.get(a["url"]) or {}).get("desc") or "").split())
+        if d and d not in got and relevant(d):
+            got.append(d)
+    for a in arts:
+        if fetch is None or left <= 0 or sum(len(d) for d in got) >= need:
+            break
+        if a["outlet"] not in direct_ids or a["outlet"] in asked or a.get("desc") or a["url"] in meta:
+            continue  # one page per outlet, and no page twice (a page already read is in `meta`)
+        asked.add(a["outlet"])
+        left -= 1
+        try:
+            page = dict(fetch(a["url"], ua))
+        except Exception:
+            continue
+        page["t"] = now.isoformat() if now else ""
+        meta[a["url"]] = page
+        d = " ".join(str(page.get("desc") or "").split())
+        if d and d not in got and relevant(d):
+            got.append(d)
+    return got
+
+
+def summary_sentences(c: dict, cfg: dict, meta: dict = None, now=None, ua: str = "", fetch=None, direct_ids=frozenset()) -> tuple:
+    """(sentences, why): as much detail as the publishers' summaries give, in whole sentences, with nothing said twice.
+    The first summary is taken in order; sentences of the other outlets are added when they add a new fact and do not lean
+    on a sentence we do not have. `why` is "skip-word in the summary" when sentences were left out for that reason."""
+    meta = {} if meta is None else meta
+    limit, most = int(cfg.get("reel_summary_chars", 600)), int(cfg.get("reel_max_sentences", 8))
+    skip = [w.lower() for w in cfg.get("reel_skip_words", DEFAULT_REEL_SKIP)]
+    head = title_words(c["title"])
+    seen = []
+    out, used, why = [], 0, ""
+    for n, desc in enumerate(read_descriptions(c, cfg, meta, now, ua, fetch, direct_ids)):
+        gap = n > 0   # a new summary starts without context, and so does the text after a sentence we left out
+        for sent in SPLIT.split(desc):
+            sent = timeless(sent.strip())
+            if not sent:
+                gap = True
+                continue
+            if sent[-1] not in TERMINAL or sent.endswith(("..", "…")):
+                break  # the feed cut this summary off here ("..." or no ending mark)
+            if any(w in sent.lower() for w in skip):
+                why, gap = "skip-word in the summary", True
+                continue
+            words = title_words(sent)
+            same = 0.6 if n == 0 else 0.4   # the same event told again by another outlet is caught sooner
+            if len(sent) < 20 or len(words - head) < 3 or any(same_thing(words, o, same) for o in seen) or (gap and sent.split()[0] in LEANING):
+                gap = gap or len(sent) < 20
+                continue
+            if used + len(sent) > limit or len(out) >= most:
+                return out, why
+            seen.append(words)
+            out.append(sent)
+            used += len(sent)
+            gap = False
+    return out, why
+
+
+def build_script(c: dict, cfg: dict, fixes: list, now=None, meta: dict = None, fetch=None, direct_ids=frozenset()) -> list:
+    """[{'show': what the caption says, 'say': what the voice reads}]: the headline, then as many whole sentences of the
+    publishers' summaries as there are (up to `reel_summary_chars`). No closing line, no outlet is named."""
+    sents, _why = summary_sentences(c, cfg, meta, now, cfg.get("user_agent", ""), fetch, direct_ids)
+    parts = [end_mark(c["title"].strip())] + [end_mark(x) for x in sents]
     out = [{"show": p, "say": for_voice(p, fixes)} for p in parts]
-    out.append({"show": "আরও খবর বিয়ন্ড বাংলায়।", "say": "আরও খবর বিয়ন্ড বাংলায়।"})
     return [s for s in out if s["say"]]
 
 
 def reel_caption(c: dict, script: list, lexicon, cfg: dict) -> str:
     """The post text for the reel: the headline, the complete summary sentences it reads, a pointer to the comment, and
     hashtags. No outlet is named."""
-    said = " ".join(s["show"] for s in script[1:-1])
+    said = " ".join(s["show"] for s in script[1:])
     parts = [c["title"]] + ([said] if said else []) + ["বিস্তারিত কমেন্টে।", " ".join(social.hashtags(c, lexicon, cfg))]
     return "\n\n".join(parts)
 
@@ -393,7 +454,7 @@ def title_size(n: int) -> int:
     return 60 if n <= 38 else 54 if n <= 52 else 48 if n <= 70 else 42 if n <= 95 else 38
 
 
-def overlay_html(title: str, date: str, credit: str, site: str, brand: str, panel_png: Path) -> str:
+def overlay_html(title: str, date: str, site: str, brand: str, panel_png: Path) -> str:
     e = html.escape
     bg = f"url(data:image/png;base64,{_png64(panel_png)})" if panel_png.exists() else "linear-gradient(#0f6b4a,#0a4f38)"
     css = f"""
@@ -406,29 +467,26 @@ html,body{{width:{W}px;height:{H}px;background:transparent}}
 .title{{position:absolute;left:39px;right:39px;top:414px;height:196px;display:flex;align-items:center;justify-content:center;text-align:center;
  text-wrap:balance;color:#fff;font-weight:700;line-height:1.3;font-size:{title_size(len(title))}px;text-shadow:0 4px 0 rgba(0,0,0,.22)}}
 .ring{{position:absolute;left:{WIN_X - 4}px;top:{WIN_Y - 4}px;width:{WIN_W + 8}px;height:{WIN_H + 8}px;border:4px solid #fff}}
-.credit{{position:absolute;left:30px;right:30px;top:1504px;text-align:center;color:rgba(255,255,255,.88);font-size:24px;font-weight:500;text-shadow:0 2px 6px rgba(0,0,0,.7)}}
 .foot{{position:absolute;left:0;right:0;top:1566px;height:69px;background:#0b1913;border-top:4px solid #d9480f;display:flex;align-items:center;justify-content:center;gap:18px;color:#fff;font-size:31px;font-weight:500}}
 .foot svg{{width:39px;height:39px}}.foot b{{font-weight:700}}.foot i{{font-style:normal;color:#f4a261}}
 """
     return (f'<!doctype html><html lang="bn"><head><meta charset="utf-8"><style>{cutcard._font_css()}{COMMON_CSS}{css}</style></head><body>'
             f'<div class="panel"></div><div class="badge">{social.logo_svg()}<div><span>Beyond</span><span>Bangla</span></div></div>'
             f'<div class="date">{e(date)}</div><div class="title"><span>{e(title)}</span></div><div class="ring"></div>'
-            f'<div class="credit">{e(credit)}</div>'
             f'<div class="foot">{social.logo_svg()}<b>{e(brand)}</b><i>•</i><span>{e(site)}</span></div></body></html>')
 
 
-def endcard_html(brand: str, tagline: str, site: str) -> str:
+def endcard_html(brand: str) -> str:
+    """The closing picture: the Beyond Bangla logo and name, nothing else."""
     e = html.escape
     css = f"""
 html,body{{width:{W}px;height:{H}px}}
-body{{background:radial-gradient(circle at 50% 38%,#12553f 0%,#0b1913 70%);color:#fff;display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center}}
-.lg svg{{width:285px;height:285px;border-radius:60px;box-shadow:0 21px 60px rgba(0,0,0,.45)}}
-h1{{margin:51px 0 0;font-size:105px;font-weight:700;letter-spacing:.75px}}
-p{{margin:33px 90px 0;font-size:45px;font-weight:500;line-height:1.45;color:#e7efe9}}
-.u{{margin-top:51px;font-size:40px;font-weight:700;background:#d9480f;padding:12px 39px;border-radius:60px}}
+body{{background:radial-gradient(circle at 50% 42%,#12553f 0%,#0b1913 70%);color:#fff;display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center}}
+.lg svg{{width:330px;height:330px;border-radius:70px;box-shadow:0 21px 60px rgba(0,0,0,.45)}}
+h1{{margin:60px 0 0;font-size:120px;font-weight:700;letter-spacing:.75px}}
 """
     return (f'<!doctype html><html lang="bn"><head><meta charset="utf-8"><style>{cutcard._font_css()}{COMMON_CSS}{css}</style></head><body>'
-            f'<div class="lg">{social.logo_svg()}</div><h1>{e(brand)}</h1><p>{e(tagline)}</p><div class="u">{e(site)}</div></body></html>')
+            f'<div class="lg">{social.logo_svg()}</div><h1>{e(brand)}</h1></body></html>')
 
 
 def captions_html(texts: list) -> str:
@@ -507,12 +565,6 @@ def video_command(photos: list, total: float, overlay: Path, caps_list: Path, na
     return cmd
 
 
-def credit_line(outlets: list, names: dict, brand: str) -> str:
-    shown = [names.get(o, o) for o in dict.fromkeys(outlets)]
-    who = ", ".join(shown[:3]) + (" ইত্যাদি" if len(shown) > 3 else "")
-    return f"ছবি: {who} · ভয়েস: এআই · গ্রাফিক: {brand}"
-
-
 def make_reel(c: dict, script: list, photos: list, cfg: dict, env: dict, names: dict, out_dir: Path, now: datetime,
               providers: dict = None, chrome: str = "") -> dict:
     """Make one reel in out_dir as <id>.mp4. Returns {'file', 'seconds', 'voice'}."""
@@ -539,10 +591,9 @@ def make_reel(c: dict, script: list, photos: list, cfg: dict, env: dict, names: 
             prep_photo(data, p)
             jpgs.append(p)
         date = cutcard.date_label(now.isoformat())
-        credit = credit_line([p[2] for p in photos], names, brand)
         overlay, endcard = tmp / "overlay.png", tmp / "endcard.png"
-        shoot(overlay_html(c["title"], date, credit, site, brand, ROOT / "social" / "reel" / "panel_bg.png"), overlay, W, H, chrome)
-        shoot(endcard_html(brand, cfg.get("tagline", ""), site), endcard, W, H, chrome)
+        shoot(overlay_html(c["title"], date, site, brand, ROOT / "social" / "reel" / "panel_bg.png"), overlay, W, H, chrome)
+        shoot(endcard_html(brand), endcard, W, H, chrome)
         # the captions: one tall page, cut into bands
         band_png = tmp / "bands.png"
         shoot(captions_html([t for _, _, t in cues]), band_png, WIN_W, CAP_H * len(cues), chrome)
@@ -569,13 +620,15 @@ def make_reel(c: dict, script: list, photos: list, cfg: dict, env: dict, names: 
 
 
 def pick_and_make(clusters: list, cfg: dict, env: dict, now: datetime, lexicon, names: dict, out_dir: Path, get_image=None,
-                  providers: dict = None, meta: dict = None, chrome: str = "") -> dict:
+                  providers: dict = None, meta: dict = None, chrome: str = "", fetch=None, direct_ids=frozenset()) -> dict:
     """Go down the biggest stories and make up to `reel_draft_max` reels. Returns the report."""
     get_image = get_image or social.fetch_image
     fixes = load_fixes()
     skip = [w.lower() for w in cfg.get("reel_skip_words", DEFAULT_REEL_SKIP)]
     min_out = int(cfg.get("reel_min_outlets", 3))
     min_photos = int(cfg.get("reel_min_photos", 2))
+    min_summary = int(cfg.get("reel_min_summary", 2))   # whole summary sentences a story needs besides its headline
+    meta = {} if meta is None else meta
     want = int(cfg.get("reel_draft_max", 2))
     report = {"made": [], "skipped": [], "problems": []}
     oldest = (now - timedelta(hours=float(cfg.get("reel_max_age_hours", 30)))).isoformat()
@@ -588,16 +641,13 @@ def pick_and_make(clusters: list, cfg: dict, env: dict, now: datetime, lexicon, 
         if any(w in c["title"].lower() for w in skip):
             report["skipped"].append({**short, "why": "skip-word in the headline"})
             continue
-        script = build_script(c, cfg, fixes, now)
-        said = " ".join(s["show"] for s in script[1:-1])
-        if len(script) < 3:
-            report["skipped"].append({**short, "why": "no publisher summary to read"})
+        sents, why = summary_sentences(c, cfg, meta, now, cfg.get("user_agent", ""), fetch, direct_ids)
+        if len(sents) < min_summary:
+            report["skipped"].append({**short, "why": why or f"no publisher summary to read ({len(sents)} whole sentence(s) found, {min_summary} needed)"})
             continue
-        if any(w in said.lower() for w in skip):
-            report["skipped"].append({**short, "why": "skip-word in the summary"})
-            continue
+        script = build_script(c, cfg, fixes, now, meta)
         try:
-            photos = pick_photos(c, cfg, get_image, now, meta if meta is not None else {})
+            photos = pick_photos(c, cfg, get_image, now, meta)
         except Exception as exc:
             report["skipped"].append({**short, "why": f"photos failed: {exc}"})
             continue
@@ -658,7 +708,13 @@ def draft(args) -> int:
         meta = json.loads((Path(args.data) / "state.json").read_text(encoding="utf-8")).get("meta", {})
     except (OSError, ValueError):
         pass
-    rep = pick_and_make(clusters, cfg, os.environ, now, lexicon, cutcard.outlet_names(), out, meta=meta)
+    try:
+        feeds = json.loads((ROOT / "feeds.json").read_text(encoding="utf-8"))["feeds"]
+    except (OSError, ValueError, KeyError):
+        feeds = []
+    direct_ids = {f["id"] for f in feeds if f.get("enabled", True) and not f.get("gnews")}   # outlets whose pages the site reads
+    rep = pick_and_make(clusters, cfg, os.environ, now, lexicon, cutcard.outlet_names(), out, meta=meta,
+                        fetch=lead.fetch_meta if direct_ids else None, direct_ids=direct_ids)
     write_report(out, rep)
     print(f"reels made: {len(rep['made'])}; skipped: {len(rep['skipped'])}; problems: {rep['problems']}")
     return 0
