@@ -320,13 +320,44 @@ def prep_photo(data: bytes, out: Path) -> None:
     im.save(out, "JPEG", quality=90)
 
 
+WORD_SPLIT = re.compile(r"[\s,।?!:;\-–—\"“”'‘’()\[\]/|]+")
+
+
+def title_words(t: str) -> set:
+    return {w for w in WORD_SPLIT.split(t or "") if len(w) >= 2}
+
+
+def title_match(a: dict, c: dict) -> float:
+    """How much of the story's headline an article's own headline shares (0 to 1)."""
+    x, y = title_words(c["title"]), title_words(a.get("title", ""))
+    return len(x & y) / len(x | y) if x | y else 0.0
+
+
+def ranked_photos(c: dict, meta: dict) -> list:
+    """[(url, outlet, match)] with the photos of the articles that match the story's headline best first, so a
+    side story in the same group (a different place, another event) does not give the opening picture."""
+    out, seen = [], set()
+    for a in sorted(c["articles"], key=lambda a: a["pub"], reverse=True):
+        m = title_match(a, c)
+        for img in (a.get("img"), (meta.get(a["url"]) or {}).get("img")):
+            if img and img not in seen:
+                seen.add(img)
+                out.append((img, a["outlet"], m))
+    out.sort(key=lambda t: -t[2])  # stable: newest first among equals
+    return out
+
+
 def pick_photos(c: dict, cfg: dict, get_image, now: datetime, meta: dict) -> list:
-    """Up to `reel_max_photos` sharp, different photos of the story: [(bytes, url, outlet)]."""
+    """Up to `reel_max_photos` sharp, different photos of the story: [(bytes, url, outlet)]. Photos from articles that
+    hardly match the headline (below `reel_photo_match`) are used only when too few good ones are found."""
     ua = cfg["user_agent"]
     want, found, hashes = int(cfg.get("reel_max_photos", 5)), [], []
+    least, match_floor = int(cfg.get("reel_min_photos", 2)), float(cfg.get("reel_photo_match", 0.3))
     tries = 0
-    for url, outlet in social.photo_candidates(c, set(), meta, now, ua):
+    for url, outlet, match in ranked_photos(c, meta):
         if len(found) >= want or tries >= int(cfg.get("reel_photo_tries", 14)):
+            break
+        if match < match_floor and len(found) >= least:
             break
         tries += 1
         try:
