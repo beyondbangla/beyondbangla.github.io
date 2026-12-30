@@ -29,7 +29,7 @@ def wav_file(path: Path, seconds: float) -> Path:
 
 
 def story(i="s1", title="খালেদা জিয়ার মৃত্যুবার্ষিকীতে শীতবস্ত্র বিতরণ", desc=None, n=5, latest="2026-12-30T08:00:00+00:00"):
-    desc = "প্রথম মৃত্যুবার্ষিকী উপলক্ষে অসহায় মানুষের মধ্যে শীতবস্ত্র বিতরণ করা হয়েছে। অনুষ্ঠানে অনেকে অংশ নেন। বুধবার সকালে রাজধানীর" if desc is None else desc
+    desc = "প্রথম মৃত্যুবার্ষিকী উপলক্ষে অসহায় মানুষের মধ্যে শীতবস্ত্র বিতরণ করা হয়েছে। অনুষ্ঠানে রাজধানীর বিভিন্ন এলাকার মানুষ অংশ নেন। বুধবার সকালে রাজধানীর" if desc is None else desc
     arts = [{"url": f"https://a{k}.example/x", "title": title, "outlet": f"o{k}", "lang": "bn", "pub": "2026-12-30T07:00:00+00:00",
              "img": f"https://a{k}.example/p.jpg", **({"desc": desc} if k == 0 and desc else {})} for k in range(n)]
     return {"id": i, "lang": "bn", "title": title, "n_outlets": n, "latest": latest, "articles": arts, "cat": "politics"}
@@ -44,40 +44,32 @@ class WordTests(unittest.TestCase):
         got = reel.sentences("ড. মো. সাইফুল বলেছেন, কাজ হবে। আরও বলেন, দেরি হবে না।", 300)
         self.assertEqual(got, ["ড. মো. সাইফুল বলেছেন, কাজ হবে।", "আরও বলেন, দেরি হবে না।"])
 
-    def test_the_script_reads_headline_then_complete_summary_sentences_then_a_closing_line(self):
+    def test_the_script_reads_headline_then_every_complete_summary_sentence_and_nothing_else(self):
         c = story()
         script = reel.build_script(c, CFG, reel.load_fixes())
         said = [s["say"] for s in script]
-        self.assertEqual(said[0], "খালেদা জিয়ার মৃত্যুবার্ষিকীতে শীতবস্ত্র বিতরণ।")
-        self.assertIn("প্রথম মৃত্যুবার্ষিকী উপলক্ষে অসহায় মানুষের মধ্যে শীতবস্ত্র বিতরণ করা হয়েছে।", said)
-        self.assertFalse(any("রাজধানীর" in s for s in said), "the sentence cut off by the feed must not be read")
-        self.assertEqual(said[-1], "আরও খবর বিয়ন্ড বাংলায়।")
-        self.assertFalse(any("o0" in s["show"] for s in script), "no outlet is named")
+        self.assertEqual(said, ["খালেদা জিয়ার মৃত্যুবার্ষিকীতে শীতবস্ত্র বিতরণ।",
+                                "প্রথম মৃত্যুবার্ষিকী উপলক্ষে অসহায় মানুষের মধ্যে শীতবস্ত্র বিতরণ করা হয়েছে।",
+                                "অনুষ্ঠানে রাজধানীর বিভিন্ন এলাকার মানুষ অংশ নেন।"])   # the cut-off third sentence is not read, no closing line
+        self.assertFalse(any("বিয়ন্ড" in x for x in said))
 
-    def test_today_words_are_made_timeless_or_dropped_for_an_older_story(self):
-        self.assertEqual(reel.timeless("সেলিমা রহমান আজ মঙ্গলবার ভোরে অসুস্থ হয়ে পড়েন।", False), "সেলিমা রহমান মঙ্গলবার ভোরে অসুস্থ হয়ে পড়েন।")
-        self.assertEqual(reel.timeless("গতকাল রাতে বৈঠক শেষে সিদ্ধান্ত হয়েছে।", False), "")
-        self.assertEqual(reel.timeless("গতকাল রাতে বৈঠক শেষে সিদ্ধান্ত হয়েছে।", True), "গতকাল রাতে বৈঠক শেষে সিদ্ধান্ত হয়েছে।")
-        self.assertEqual(reel.timeless("সকাল ৯টায় কালিগঞ্জে সভা শুরু হয় এবং শেষ হয়।", False), "সকাল ৯টায় কালিগঞ্জে সভা শুরু হয় এবং শেষ হয়।")  # সকাল, কালিগঞ্জ are not "কাল"
-
-    def test_a_story_is_from_today_by_the_dhaka_date_of_its_first_article(self):
-        c = {"articles": [{"pub": "2026-12-29T20:00:00+00:00"}, {"pub": "2026-12-30T05:00:00+00:00"}]}  # 02:00 on 30 Dec in Dhaka
-        self.assertTrue(reel.written_today(c, datetime(2026, 12, 30, 9, 0, tzinfo=timezone.utc)))
-        self.assertFalse(reel.written_today(c, datetime(2026, 12, 31, 9, 0, tzinfo=timezone.utc)))
-        self.assertFalse(reel.written_today({"articles": []}, NOW))
+    def test_today_words_are_made_timeless_or_the_sentence_is_dropped(self):
+        self.assertEqual(reel.timeless("সেলিমা রহমান আজ মঙ্গলবার ভোরে অসুস্থ হয়ে পড়েন।"), "সেলিমা রহমান মঙ্গলবার ভোরে অসুস্থ হয়ে পড়েন।")
+        self.assertEqual(reel.timeless("প্রথম মৃত্যুবার্ষিকী আজ ৩০ ডিসেম্বর।"), "প্রথম মৃত্যুবার্ষিকী ৩০ ডিসেম্বর।")
+        self.assertEqual(reel.timeless("গতকাল রাতে বৈঠক শেষে সিদ্ধান্ত হয়েছে।"), "")
+        self.assertEqual(reel.timeless("আজ বিকেলে জানাজা অনুষ্ঠিত হবে।"), "")
+        self.assertEqual(reel.timeless("সকাল ৯টায় কালিগঞ্জে সভা শুরু হয় এবং শেষ হয়।"), "সকাল ৯টায় কালিগঞ্জে সভা শুরু হয় এবং শেষ হয়।")  # সকাল, কালিগঞ্জ are not "কাল"
 
     def test_the_script_for_an_older_story_does_not_say_today(self):
-        c = story(desc="সেলিমা রহমান আজ মঙ্গলবার ভোরে নিজ বাসায় অসুস্থ হয়ে পড়েন। গতকাল রাতেও তিনি সভায় অংশ নিয়েছিলেন বলে জানা গেছে।")
-        for a in c["articles"]:
-            a["pub"] = "2026-12-29T07:00:00+00:00"  # the day before NOW
+        c = story(title="সেলিমা রহমান মারা গেছেন", desc="সেলিমা রহমান আজ মঙ্গলবার ভোরে নিজ বাসায় অসুস্থ হয়ে পড়েন। গতকাল রাতেও তিনি সভায় অংশ নিয়েছিলেন বলে জানা গেছে।")
         said = " ".join(s["say"] for s in reel.build_script(c, CFG, reel.load_fixes(), NOW))
         self.assertIn("মঙ্গলবার ভোরে", said)
         self.assertNotIn("আজ", said)
         self.assertNotIn("গতকাল", said)
 
-    def test_without_a_summary_only_the_headline_and_closing_line_are_left(self):
+    def test_without_a_summary_only_the_headline_is_left(self):
         script = reel.build_script(story(desc=""), CFG, reel.load_fixes())
-        self.assertEqual(len(script), 2)
+        self.assertEqual(len(script), 1)
 
     def test_captions_are_short_and_keep_every_word(self):
         text = "সাবেক প্রধানমন্ত্রী ও মরহুমা বেগম খালেদা জিয়ার প্রথম মৃত্যুবার্ষিকী উপলক্ষে অসহায় ও দুস্থ মানুষের মধ্যে দিনব্যাপী শীতবস্ত্র বিতরণ কার্যক্রমের উদ্বোধন করেছেন প্রধানমন্ত্রী।"
@@ -94,7 +86,8 @@ class WordTests(unittest.TestCase):
         parts = cap.split("\n\n")
         self.assertEqual(parts[0], c["title"])
         self.assertEqual(parts[-2:], ["বিস্তারিত কমেন্টে।", "#BeyondBangla #রাজনীতি"])
-        self.assertNotIn("রাজধানীর", cap)
+        self.assertNotIn("বুধবার সকালে", cap)   # the cut-off sentence is not in the post text either
+        self.assertNotIn("o0", cap)
 
 
 class PhotoOrderTests(unittest.TestCase):
@@ -225,9 +218,86 @@ class CommandTests(unittest.TestCase):
         self.assertEqual(cmd.count("-i"), 3 + 6 - 1)  # photos, overlay, captions, voice, end card, silence
         self.assertEqual(cmd[-1], "out.mp4")
 
-    def test_the_credit_line_names_photo_outlets_and_the_computer_voice(self):
-        line = reel.credit_line(["a", "b", "a", "c", "d"], {"a": "এক", "b": "দুই", "c": "তিন", "d": "চার"}, "Beyond Bangla")
-        self.assertEqual(line, "ছবি: এক, দুই, তিন ইত্যাদি · ভয়েস: এআই · গ্রাফিক: Beyond Bangla")
+    def test_the_frame_has_no_credit_or_voice_line_and_the_end_card_is_only_the_logo(self):
+        page = reel.overlay_html("শিরোনাম", "DATE: 30 DEC, 2026", "beyondbangla.github.io", "Beyond Bangla", Path("missing.png"))
+        self.assertNotIn("credit", page)
+        self.assertNotIn("ছবি:", page)
+        self.assertNotIn("ভয়েস", page)
+        self.assertIn("beyondbangla.github.io", page)   # the footer strip keeps the address
+        card = reel.endcard_html("Beyond Bangla")
+        self.assertIn("Beyond Bangla", card)
+        for gone in ("এক জায়গায়", "beyondbangla.github.io", "<p>"):
+            self.assertNotIn(gone, card)
+
+    def test_the_picture_window_ends_where_the_caption_band_ends(self):
+        self.assertEqual(reel.CAP_Y + reel.CAP_H, reel.WIN_Y + reel.WIN_H)
+        self.assertLess(reel.WIN_Y + reel.WIN_H + 4, 1566)   # above the footer strip, inside the middle 4:5 part
+
+
+class DetailTests(unittest.TestCase):
+    def cluster(self):
+        c = story("d", title="থার্টি ফার্স্ট নাইটে আতশবাজি নিষিদ্ধ, ১১ নির্দেশনা ডিএমপির", n=4)
+        descs = ["থার্টি ফার্স্ট নাইট উপলক্ষে ঢাকায় ১১ দফা নির্দেশনা জারি করেছে ডিএমপি। আতশবাজি ও ফানুস ওড়ানো নিষিদ্ধ করা হয়েছে।",
+                 "ডিএমপি ১১ দফা নির্দেশনা জারি করেছে থার্টি ফার্স্ট নাইট উপলক্ষে। রাত ৮টার পর রাজধানীর সড়কে বিশেষ নজরদারি থাকবে।",
+                 "তিনি জানান, নির্দেশনা না মানলে ব্যবস্থা নেওয়া হবে। সবচেয়ে সেরা খবর জানতে আমাদের সঙ্গে থাকুন সবসময়।"]
+        for a, d in zip(c["articles"], descs):
+            a["desc"] = d
+        c["articles"][3].pop("desc", None)
+        for a, t in zip(c["articles"], ["থার্টি ফার্স্ট নাইটে আতশবাজি নিষিদ্ধ, ১১ নির্দেশনা ডিএমপির", "থার্টি ফার্স্ট নাইটে ১১ নির্দেশনা ডিএমপির", "ডিএমপির নির্দেশনা", "অন্য খবর"]):
+            a["title"] = t
+        return c
+
+    def test_sentences_of_several_outlets_are_joined_without_repeating_a_fact_or_leaning_on_a_missing_sentence(self):
+        got, why = reel.summary_sentences(self.cluster(), CFG, {}, NOW)
+        self.assertEqual(why, "")
+        self.assertIn("আতশবাজি ও ফানুস ওড়ানো নিষিদ্ধ করা হয়েছে।", got)                     # the first summary, in order
+        self.assertIn("রাত ৮টার পর রাজধানীর সড়কে বিশেষ নজরদারি থাকবে।", got)                 # a new fact from another outlet
+        self.assertEqual(sum("১১ দফা" in x for x in got), 1)                                 # the repeated lead is read once
+        self.assertFalse(any(x.startswith("তিনি") for x in got))                             # "he said…" leans on a missing sentence
+        self.assertFalse(any("সবচেয়ে সেরা খবর" in x for x in got))                           # a site tagline is not a summary
+
+    def test_a_summary_cut_off_with_dots_is_not_read_to_the_end(self):
+        c = story("e", title="নোয়াখালীতে শীতবস্ত্র বিতরণ", desc="নোয়াখালীতে দরিদ্র মানুষের মধ্যে শীতবস্ত্র বিতরণ করা হয়েছে। প্রধান অতিথি হিসেবে মন্ত্রী উপস্থিত ছিলেন এবং দুই শতাধিক মানুষের মাঝে খা...")
+        got, _ = reel.summary_sentences(c, CFG, {}, NOW)
+        self.assertEqual(got, ["নোয়াখালীতে দরিদ্র মানুষের মধ্যে শীতবস্ত্র বিতরণ করা হয়েছে।"])
+
+    def test_the_same_event_told_again_in_other_words_by_another_outlet_is_read_once(self):
+        c = story("h", title="খালেদা জিয়ার মৃত্যুবার্ষিকীতে প্রধানমন্ত্রীর শীতবস্ত্র বিতরণ", n=3, desc=None)
+        c["articles"][0]["desc"] = "সাবেক প্রধানমন্ত্রী ও মরহুমা বেগম খালেদা জিয়ার প্রথম মৃত্যুবার্ষিকী উপলক্ষে অসহায় ও দুস্থ মানুষের মধ্যে দিনব্যাপী শীতবস্ত্র বিতরণ কার্যক্রমের উদ্বোধন করেছেন প্রধানমন্ত্রী তারেক রহমান।"
+        c["articles"][1]["desc"] = "সাবেক প্রধানমন্ত্রী ও বিএনপি চেয়ারপারসন বেগম খালেদা জিয়ার প্রথম মৃত্যুবার্ষিকী উপলক্ষে নোয়াখালী বিজ্ঞান ও প্রযুক্তি বিশ্ববিদ্যালয়ে স্মারক ফলক উন্মোচন করা হয়েছে।"
+        got, _ = reel.summary_sentences(c, CFG, {}, NOW)
+        self.assertEqual(len(got), 1)
+
+    def test_the_text_is_cut_at_a_whole_sentence_when_the_limit_is_reached(self):
+        got, _ = reel.summary_sentences(self.cluster(), dict(CFG, reel_summary_chars=70), {}, NOW)
+        self.assertEqual(len(got), 1)
+        self.assertTrue(got[0].endswith("।"))
+
+    def test_pages_of_outlets_that_allow_it_are_read_once_each_and_kept(self):
+        c = story("f", title="সেলিমা রহমান মারা গেছেন", n=4)
+        asked = []
+
+        def fetch(url, ua):
+            asked.append(url)
+            return {"img": "", "desc": "সেলিমা রহমান মারা গেছেন বলে নিশ্চিত করেছে তাঁর পরিবার। জানাজা হবে বিকেলে।"}
+
+        meta = {}
+        got, _ = reel.summary_sentences(c, CFG, meta, NOW, "ua", fetch, {"o0", "o1", "o2"})
+        self.assertEqual(sorted(asked), ["https://a1.example/x", "https://a2.example/x"])   # one page per allowed outlet; o3 is not allowed
+        n = len(asked)
+        reel.summary_sentences(c, CFG, meta, NOW, "ua", fetch, {"o0", "o1", "o2"})
+        self.assertEqual(len(asked), n)                       # pages already read are not read again
+        self.assertEqual(reel.summary_sentences(c, CFG, {}, NOW, "ua", None, {"o0"})[0], [])   # no fetch function: no network
+        self.assertTrue(got)
+
+    def test_a_page_that_breaks_or_is_not_allowed_is_skipped_without_harm(self):
+        c = story("g", title="সেলিমা রহমান মারা গেছেন", n=3)
+
+        def fetch(url, ua):
+            raise OSError("down")
+
+        self.assertEqual(reel.summary_sentences(c, CFG, {}, NOW, "ua", fetch, {"o0", "o1"})[0], [])
+        self.assertEqual(reel.summary_sentences(c, CFG, {}, NOW, "ua", lambda u, a: {"img": "", "desc": ""}, {"o0"})[0], [])
 
 
 class PickTests(unittest.TestCase):
@@ -259,7 +329,7 @@ class PickTests(unittest.TestCase):
 
     def test_it_skips_small_old_unsafe_summaryless_and_photo_poor_stories_and_says_why(self):
         clusters = [story("small", n=2), story("old", latest="2026-12-20T00:00:00+00:00"),
-                    story("arrest", title="কয়েকজন গ্রেপ্তার হয়েছেন"), story("nosummary", desc=""), story("badsummary", desc="একজন নিহত হয়েছেন এলাকায়, পুলিশ জানায়।")]
+                    story("arrest", title="কয়েকজন গ্রেপ্তার হয়েছেন"), story("nosummary", desc=""), story("badsummary", desc="খালেদা জিয়ার মৃত্যুবার্ষিকীতে একজন নিহত হয়েছেন এলাকায় পুলিশ জানায়।")]
         rep, made = self.run_pick(clusters)
         self.assertEqual(made, [])
         why = {s["id"]: s["why"] for s in rep["skipped"]}
