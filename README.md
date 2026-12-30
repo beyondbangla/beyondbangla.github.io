@@ -102,9 +102,11 @@ If Facebook refuses (for example the token expired), the run shows a yellow warn
 
 A second workflow, `reel-drafts`, makes **draft** reels for the biggest stories of the day. It never posts anything.
 
-- It picks stories that three or more outlets carry, that have at least two usable photos, and that have a full publisher summary. It skips arrest, death and violence stories.
-- It reads the headline and the complete summary sentences in Bangla. It adds Bangla captions, a credit line with the photo outlets, and the Beyond Bangla end card.
-- Voice: Azure (if you add the secrets `AZURE_SPEECH_KEY` and `AZURE_SPEECH_REGION`), then Edge voice `bn-BD-NabanitaNeural`, then Google. The report says which one was used.
+- It picks stories that three or more outlets carry, that have at least two usable photos, and that have at least two whole summary sentences. It skips arrest, death and violence stories (`reel_skip_words`).
+- The voice reads the headline, then as much detail as the outlets' own summaries give: feed summaries, then the summary line of a few outlets' story pages (robots.txt respected, same rule as the site). Only whole sentences are read, nothing is said twice, and "today", "yesterday" and "tomorrow" are never read. There is no closing line.
+- On screen: Bangla captions over the photos, the Beyond Bangla frame, and an end card with only the logo. No credit line, no "voice: AI" line.
+- Photos of the articles whose headline matches the story best come first.
+- Voice: Azure (if you add the secrets `AZURE_SPEECH_KEY` and `AZURE_SPEECH_REGION`), then Edge voice `bn-BD-NabanitaNeural`, then Google. The male Bangladeshi voice is `bn-BD-PradeepNeural`: set `reel_voice` in `config.json` to use it.
 - Results go to the `draft-reels` branch: `<id>.mp4`, `<id>.txt` (post text with hashtags) and `report.md`.
 - If the voice says a word wrongly, add a pair to `reel_voice.json`, for example `["মো:", "মোহাম্মদ"]`.
 - Settings are the `reel_*` keys in `config.json`. There is no posting step yet.
