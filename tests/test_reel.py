@@ -1,0 +1,261 @@
+"""Tests for the draft reels (aggregator/reel.py). Needs no network. The picture and video tests run only where
+ffmpeg, Chrome and pillow are installed."""
+import importlib.util
+import json
+import shutil
+import subprocess
+import tempfile
+import unittest
+import wave
+from datetime import datetime, timezone
+from pathlib import Path
+from unittest import mock
+
+from aggregator import reel, social
+
+ROOT = Path(__file__).resolve().parent.parent
+CFG = json.loads((ROOT / "config.json").read_text(encoding="utf-8"))
+NOW = datetime(2026, 12, 30, 9, 0, tzinfo=timezone.utc)
+HAVE_VIDEO_TOOLS = bool(shutil.which("ffmpeg") and shutil.which("ffprobe") and social.find_chrome() and importlib.util.find_spec("PIL"))
+
+
+def wav_file(path: Path, seconds: float) -> Path:
+    with wave.open(str(path), "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(24000)
+        w.writeframes(b"\x00\x00" * int(24000 * seconds))
+    return path
+
+
+def story(i="s1", title="খালেদা জিয়ার মৃত্যুবার্ষিকীতে শীতবস্ত্র বিতরণ", desc=None, n=5, latest="2026-12-30T08:00:00+00:00"):
+    desc = "প্রথম মৃত্যুবার্ষিকী উপলক্ষে অসহায় মানুষের মধ্যে শীতবস্ত্র বিতরণ করা হয়েছে। অনুষ্ঠানে অনেকে অংশ নেন। বুধবার সকালে রাজধানীর" if desc is None else desc
+    arts = [{"url": f"https://a{k}.example/x", "title": title, "outlet": f"o{k}", "lang": "bn", "pub": "2026-12-30T07:00:00+00:00",
+             "img": f"https://a{k}.example/p.jpg", **({"desc": desc} if k == 0 and desc else {})} for k in range(n)]
+    return {"id": i, "lang": "bn", "title": title, "n_outlets": n, "latest": latest, "articles": arts, "cat": "politics"}
+
+
+class WordTests(unittest.TestCase):
+    def test_voice_text_has_the_known_fixes_and_no_links_or_marks(self):
+        t = reel.for_voice("মো: সাইফুল বলেন, “৫% বাড়বে” — দেখুন https://x.example #tag", reel.load_fixes())
+        self.assertEqual(t, "মোহাম্মদ সাইফুল বলেন, ৫ শতাংশ বাড়বে, দেখুন")
+
+    def test_a_sentence_is_not_split_after_an_abbreviation(self):
+        got = reel.sentences("ড. মো. সাইফুল বলেছেন, কাজ হবে। আরও বলেন, দেরি হবে না।", 300)
+        self.assertEqual(got, ["ড. মো. সাইফুল বলেছেন, কাজ হবে।", "আরও বলেন, দেরি হবে না।"])
+
+    def test_the_script_reads_headline_then_complete_summary_sentences_then_a_closing_line(self):
+        c = story()
+        script = reel.build_script(c, CFG, reel.load_fixes())
+        said = [s["say"] for s in script]
+        self.assertEqual(said[0], "খালেদা জিয়ার মৃত্যুবার্ষিকীতে শীতবস্ত্র বিতরণ।")
+        self.assertIn("প্রথম মৃত্যুবার্ষিকী উপলক্ষে অসহায় মানুষের মধ্যে শীতবস্ত্র বিতরণ করা হয়েছে।", said)
+        self.assertFalse(any("রাজধানীর" in s for s in said), "the sentence cut off by the feed must not be read")
+        self.assertEqual(said[-1], "আরও খবর বিয়ন্ড বাংলায়।")
+        self.assertFalse(any("o0" in s["show"] for s in script), "no outlet is named")
+
+    def test_without_a_summary_only_the_headline_and_closing_line_are_left(self):
+        script = reel.build_script(story(desc=""), CFG, reel.load_fixes())
+        self.assertEqual(len(script), 2)
+
+    def test_captions_are_short_and_keep_every_word(self):
+        text = "সাবেক প্রধানমন্ত্রী ও মরহুমা বেগম খালেদা জিয়ার প্রথম মৃত্যুবার্ষিকী উপলক্ষে অসহায় ও দুস্থ মানুষের মধ্যে দিনব্যাপী শীতবস্ত্র বিতরণ কার্যক্রমের উদ্বোধন করেছেন প্রধানমন্ত্রী।"
+        pieces = reel.chunk(text)
+        self.assertEqual(" ".join(pieces).split(), text.split())
+        self.assertTrue(all(len(p) <= reel.CHUNK_CHARS + 15 for p in pieces), [len(p) for p in pieces])
+        self.assertEqual(reel.chunk("ছোট বাক্য।"), ["ছোট বাক্য।"])
+
+    def test_the_reel_caption_has_headline_summary_pointer_and_hashtags_and_no_outlet(self):
+        c = story()
+        lex = mock.Mock()
+        with mock.patch.object(social, "hashtags", return_value=["#BeyondBangla", "#রাজনীতি"]):
+            cap = reel.reel_caption(c, reel.build_script(c, CFG, reel.load_fixes()), lex, CFG)
+        parts = cap.split("\n\n")
+        self.assertEqual(parts[0], c["title"])
+        self.assertEqual(parts[-2:], ["বিস্তারিত কমেন্টে।", "#BeyondBangla #রাজনীতি"])
+        self.assertNotIn("রাজধানীর", cap)
+
+
+class TimeTests(unittest.TestCase):
+    def test_the_narration_has_the_silences_and_the_right_times(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            wavs = [wav_file(tmp / "a.wav", 2.0), wav_file(tmp / "b.wav", 3.0)]
+            tl = reel.make_narration(wavs, tmp / "n.wav")
+            self.assertAlmostEqual(tl["starts"][0], reel.LEAD, places=2)
+            self.assertAlmostEqual(tl["ends"][0], reel.LEAD + 2.0, places=2)
+            self.assertAlmostEqual(tl["starts"][1], reel.LEAD + 2.0 + reel.GAP, places=2)
+            self.assertAlmostEqual(tl["total"], reel.LEAD + 2.0 + reel.GAP + 3.0 + reel.TAIL, places=2)
+            with wave.open(str(tmp / "n.wav")) as w:
+                self.assertAlmostEqual(w.getnframes() / 24000, tl["total"], places=2)
+
+    def test_captions_cover_the_whole_reel_without_holes(self):
+        script = [{"show": "প্রথম বাক্য।"}, {"show": "দ্বিতীয় বাক্য " * 12 + "শেষ।"}, {"show": "শেষ লাইন।"}]
+        starts, ends, total = [0.6, 3.0, 12.0], [2.6, 11.0, 13.0], 14.0
+        cues = reel.caption_cues(script, starts, ends, total)
+        self.assertEqual(cues[0][0], 0.0)
+        self.assertEqual(cues[-1][1], total)
+        for (a1, z1, _), (a2, z2, _) in zip(cues, cues[1:]):
+            self.assertAlmostEqual(z1, a2, places=6)
+            self.assertLess(a2, z2)
+        self.assertGreater(len(cues), 3)
+        self.assertGreaterEqual(cues[1][0], 2.6 - 1e-6)  # the second sentence's text does not appear before its voice
+
+
+class VoiceTests(unittest.TestCase):
+    def test_the_first_provider_that_works_is_used_and_failures_are_listed(self):
+        calls = []
+
+        def good(text, path, cfg, env):
+            calls.append("good")
+            path.write_bytes(b"x" * 2000)
+
+        def bad(text, path, cfg, env):
+            calls.append("bad")
+            raise OSError("down")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(reel.time, "sleep"):
+                name = reel.synthesize("কথা", Path(tmp) / "a.mp3", CFG, {}, {"bad": bad, "good": good}, order=["bad", "good"])
+        self.assertEqual(name, "good")
+        self.assertEqual(calls, ["bad", "bad", "good"])  # the bad one was tried twice
+
+    def test_when_nothing_works_the_error_says_why(self):
+        def none(text, path, cfg, env):
+            raise reel.TTSError("not installed")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(reel.TTSError) as cm:
+                reel.synthesize("কথা", Path(tmp) / "a.mp3", CFG, {}, {"x": none}, order=["x"])
+        self.assertIn("x: not installed", str(cm.exception))
+
+    def test_azure_needs_a_key_and_sends_the_text_as_ssml(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "a.mp3"
+            with self.assertRaises(reel.TTSError):
+                reel.tts_azure("কথা", path, CFG, {})
+            seen = {}
+
+            class Resp:
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *a):
+                    return False
+
+                def read(self):
+                    return b"audio" * 500
+
+            def fake_open(req, timeout=0):
+                seen["url"], seen["body"], seen["key"] = req.full_url, req.data.decode(), req.get_header("Ocp-apim-subscription-key")
+                return Resp()
+
+            with mock.patch.object(reel.urllib.request, "urlopen", fake_open):
+                reel.tts_azure("কথা & আরও", path, CFG, {"AZURE_SPEECH_KEY": "k", "AZURE_SPEECH_REGION": "southeastasia"})
+            self.assertTrue(seen["url"].startswith("https://southeastasia.tts.speech.microsoft.com/"))
+            self.assertIn("bn-BD-NabanitaNeural", seen["body"])
+            self.assertIn("কথা &amp; আরও", seen["body"])
+            self.assertEqual(seen["key"], "k")
+            self.assertGreater(path.stat().st_size, 1000)
+
+
+class CommandTests(unittest.TestCase):
+    def test_the_slideshow_is_as_long_as_the_voice_and_photos_cross_fade(self):
+        cmd = reel.video_command([Path(f"p{i}.jpg") for i in range(3)], 20.0, Path("o.png"), Path("c.txt"), Path("n.wav"), Path("e.png"), Path("out.mp4"))
+        fc = cmd[cmd.index("-filter_complex") + 1]
+        d = (20.0 + 2 * reel.FADE) / 3  # each photo is shown for 7 s, 0.5 s of it shared with the next
+        self.assertIn(f"d={int(round(d * reel.FPS))}", fc)
+        self.assertIn("xfade=transition=fade:duration=0.5:offset=6.500", fc)
+        self.assertIn("xfade=transition=fade:duration=0.5:offset=13.000", fc)
+        self.assertIn("trim=duration=20.000", fc)
+        self.assertEqual(cmd.count("-i"), 3 + 6 - 1)  # photos, overlay, captions, voice, end card, silence
+        self.assertEqual(cmd[-1], "out.mp4")
+
+    def test_the_credit_line_names_photo_outlets_and_the_computer_voice(self):
+        line = reel.credit_line(["a", "b", "a", "c", "d"], {"a": "এক", "b": "দুই", "c": "তিন", "d": "চার"}, "Beyond Bangla")
+        self.assertEqual(line, "ছবি: এক, দুই, তিন ইত্যাদি · ভয়েস: এআই · গ্রাফিক: Beyond Bangla")
+
+
+class PickTests(unittest.TestCase):
+    def run_pick(self, clusters, cfg_over=None, photos=3, tts_fail=False):
+        made = []
+
+        def fake_make(c, script, ph, cfg, env, names, out_dir, now, providers=None, chrome=""):
+            if tts_fail:
+                raise reel.TTSError("no voice")
+            made.append(c["id"])
+            return {"file": f"{c['id']}.mp4", "seconds": 20.0, "voice": "fake"}
+
+        cfg = dict(CFG, reel_draft_max=2, **(cfg_over or {}))
+        got = iter(range(100))
+        photo = lambda url, ua, max_upscale=2.0: (b"img%d" % next(got), "jpeg")
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(reel, "make_reel", fake_make), \
+                mock.patch.object(reel, "ahash", side_effect=lambda d: int.from_bytes(d[-1:], "big") * 0x0101010101010101 % (1 << 64)), \
+                mock.patch.object(reel.cutcard, "padded_sides", return_value=False), \
+                mock.patch.object(social, "hashtags", return_value=["#BeyondBangla"]):
+            for c in clusters:
+                c["articles"] = c["articles"][:photos]
+            rep = reel.pick_and_make(clusters, cfg, {}, NOW, mock.Mock(), {}, Path(tmp), get_image=photo, meta={})
+            return rep, made
+
+    def test_it_makes_at_most_the_asked_number_biggest_first(self):
+        rep, made = self.run_pick([story("a", n=4), story("b", n=9), story("c", n=6)])
+        self.assertEqual(made, ["b", "c"])
+        self.assertEqual([m["id"] for m in rep["made"]], ["b", "c"])
+
+    def test_it_skips_small_old_unsafe_summaryless_and_photo_poor_stories_and_says_why(self):
+        clusters = [story("small", n=2), story("old", latest="2026-12-20T00:00:00+00:00"),
+                    story("arrest", title="কয়েকজন গ্রেপ্তার হয়েছেন"), story("nosummary", desc=""), story("badsummary", desc="একজন নিহত হয়েছেন এলাকায়, পুলিশ জানায়।")]
+        rep, made = self.run_pick(clusters)
+        self.assertEqual(made, [])
+        why = {s["id"]: s["why"] for s in rep["skipped"]}
+        self.assertNotIn("small", why)  # too few outlets: not even a candidate
+        self.assertNotIn("old", why)
+        self.assertIn("skip-word", why["arrest"])
+        self.assertIn("summary", why["nosummary"])
+        self.assertIn("skip-word in the summary", why["badsummary"])
+
+    def test_a_story_with_one_photo_is_skipped(self):
+        rep, made = self.run_pick([story("a")], photos=1)
+        self.assertEqual(made, [])
+        self.assertIn("usable photo", rep["skipped"][0]["why"])
+
+    def test_if_the_voice_is_down_it_stops_and_reports_it(self):
+        rep, made = self.run_pick([story("a"), story("b")], tts_fail=True)
+        self.assertEqual(made, [])
+        self.assertEqual(len(rep["problems"]), 1)
+        self.assertIn("voice failed", rep["problems"][0])
+
+
+@unittest.skipUnless(HAVE_VIDEO_TOOLS, "needs ffmpeg, Chrome and pillow")
+class VideoTests(unittest.TestCase):
+    def test_a_whole_reel_is_made_with_the_right_size_and_length(self):
+        from PIL import Image
+        import io
+
+        def jpg(color):
+            b = io.BytesIO()
+            Image.new("RGB", (900, 600), color).save(b, "JPEG")
+            return b.getvalue()
+
+        def tone(text, path, cfg, env):
+            secs = max(1.2, len(text) * 0.05)
+            subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", f"sine=frequency=220:duration={secs}", "-q:a", "5", str(path)], check=True)
+
+        c = story("t1")
+        script = reel.build_script(c, CFG, reel.load_fixes())
+        photos = [(jpg((200, 40, 40)), "u1", "o0"), (jpg((40, 200, 40)), "u2", "o1"), (jpg((40, 40, 200)), "u3", "o2")]
+        with tempfile.TemporaryDirectory() as tmp:
+            res = reel.make_reel(c, script, photos, CFG, {}, {"o0": "এক"}, Path(tmp), NOW, providers={"fake": tone}, chrome="") \
+                if False else reel.make_reel(c, script, photos, dict(CFG, reel_providers=["fake"]), {}, {"o0": "এক"}, Path(tmp), NOW, providers={"fake": tone})
+            out = Path(tmp) / res["file"]
+            info = json.loads(subprocess.run(["ffprobe", "-v", "error", "-show_streams", "-of", "json", str(out)], capture_output=True, check=True).stdout)
+            v = next(s for s in info["streams"] if s["codec_type"] == "video")
+            self.assertEqual((v["width"], v["height"]), (1080, 1920))
+            self.assertTrue(any(s["codec_type"] == "audio" for s in info["streams"]))
+            self.assertGreater(res["seconds"], reel.END_SECONDS + 5)
+            self.assertEqual(res["voice"], "fake")
+
+
+if __name__ == "__main__":
+    unittest.main()
