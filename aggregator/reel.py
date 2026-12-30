@@ -87,6 +87,20 @@ def for_voice(text: str, fixes: list) -> str:
 
 SPLIT = re.compile(r"(?<=[।?!])\s+")   # not after a full stop: "মো." and "ড." are abbreviations
 TERMINAL = "।?!."
+# "ইন্না লিল্লাহি ওয়া ইন্না ইলাইহি রাজিউন" is spelled many ways and often appears twice in one report: it is left out
+DUA = re.compile(r"\(?\s*ইন্না\s*লিল্লা[\u0980-\u09FF]*\s*ওয়া\s*ইন্না\s*ইলা[\u0980-\u09FF]*\s*রা[\u0980-\u09FF]*ন\s*\)?"
+                 r"|\(?\s*ইন্না\s*লিল্লা[\u0980-\u09FF]*\s*ওয়াইন্না\s*ইলা[\u0980-\u09FF]*\s*রা[\u0980-\u09FF]*ন\s*\)?")
+
+
+def without_dua(sentence: str) -> str:
+    """The sentence without the death prayer; "" when nothing but the prayer was there."""
+    t = DUA.sub(" ", sentence)
+    t = re.sub(r"\s+([,।?!])", r"\1", " ".join(t.split())).strip(" ,;:")
+    t = t.lstrip("।?!. ")
+    body = t.rstrip(TERMINAL + " ")
+    if len(body) < 12:
+        return ""
+    return t if t[-1] in TERMINAL else t + "।"
 
 
 def sentences(text: str, limit: int) -> list:
@@ -186,6 +200,10 @@ def summary_sentences(c: dict, cfg: dict, meta: dict = None, now=None, ua: str =
                 continue
             if sent[-1] not in TERMINAL or sent.endswith(("..", "…")):
                 break  # the feed cut this summary off here ("..." or no ending mark)
+            sent = without_dua(sent)
+            if not sent:
+                gap = True
+                continue
             if any(w in sent.lower() for w in skip):
                 why, gap = "skip-word in the summary", True
                 continue
@@ -344,12 +362,23 @@ def make_narration(wavs: list, out: Path) -> dict:
     return {"total": t, "starts": starts, "ends": ends}
 
 
+QUOTES = (("‘", "’"), ("“", "”"))
+
+
+def balanced(piece: str) -> str:
+    """A caption piece with no quote mark left open: a sentence cut into pieces can split a quotation."""
+    for a, b in QUOTES:
+        if piece.count(a) != piece.count(b):
+            piece = piece.replace(a, "").replace(b, "")
+    return piece
+
+
 def caption_cues(script: list, starts: list, ends: list, total: float) -> list:
     """[(start, end, text)] with no holes: each sentence's captions share the sentence's voice time by length, and the
     last caption of a sentence stays until the next sentence starts."""
     cues = []
     for i, s in enumerate(script):
-        pieces = chunk(s["show"])
+        pieces = [balanced(p) for p in chunk(s["show"])]
         weights = [max(1, len(p)) for p in pieces]
         span_end = starts[i + 1] if i + 1 < len(script) else total
         voiced = ends[i] - starts[i]
@@ -675,6 +704,8 @@ def write_report(out: Path, rep: dict) -> None:
     lines = ["# Draft reels (nothing here was posted)", "", f"made: {len(rep['made'])}  ·  skipped: {len(rep['skipped'])}", ""]
     for p in rep["problems"]:
         lines.append(f"PROBLEM: {p}")
+    if rep.get("pages"):
+        lines += [f"story pages read this run: {rep['pages']['read']} · with a summary line: {rep['pages']['with_summary']}", ""]
     for m in rep["made"]:
         lines += ["", f"## {m['title']}", f"- file: {m['file']} · {m['seconds']} s · voice: {m['voice']} · outlets: {m['outlets']}",
                   "- the voice reads:"] + [f"  - {s}" for s in m["narration"]]
@@ -713,8 +744,11 @@ def draft(args) -> int:
     except (OSError, ValueError, KeyError):
         feeds = []
     direct_ids = {f["id"] for f in feeds if f.get("enabled", True) and not f.get("gnews")}   # outlets whose pages the site reads
+    before = set(meta)
     rep = pick_and_make(clusters, cfg, os.environ, now, lexicon, cutcard.outlet_names(), out, meta=meta,
                         fetch=lead.fetch_meta if direct_ids else None, direct_ids=direct_ids)
+    read = [u for u in meta if u not in before]
+    rep["pages"] = {"read": len(read), "with_summary": sum(1 for u in read if (meta[u] or {}).get("desc"))}
     write_report(out, rep)
     print(f"reels made: {len(rep['made'])}; skipped: {len(rep['skipped'])}; problems: {rep['problems']}")
     return 0
