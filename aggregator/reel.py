@@ -106,7 +106,35 @@ def end_mark(text: str) -> str:
     return text if text[-1] in "।?!" else text.rstrip(".,;:… ") + "।"
 
 
-def build_script(c: dict, cfg: dict, fixes: list) -> list:
+WEEKDAYS = "শনিবার|রবিবার|সোমবার|মঙ্গলবার|বুধবার|বৃহস্পতিবার|শুক্রবার"
+TODAY_WORD = re.compile(rf"আজ\s+({WEEKDAYS})")
+RELATIVE = re.compile(r"(?<![\u0980-\u09FF])(আজ|আজই|আজকে|আজকের|গতকাল|আগামীকাল|কাল|পরশু|গতরাত|গতরাতে)(?![\u0980-\u09FF])")
+DHAKA = timezone(timedelta(hours=6))
+
+
+def written_today(c: dict, now) -> bool:
+    """True when the story's first article came out on today's date in Dhaka."""
+    if now is None:
+        return False
+    days = []
+    for a in c.get("articles", []):
+        try:
+            days.append(datetime.fromisoformat(str(a["pub"]).replace("Z", "+00:00")).astimezone(DHAKA).date())
+        except (KeyError, ValueError, TypeError):
+            continue
+    return bool(days) and min(days) == now.astimezone(DHAKA).date()
+
+
+def timeless(sentence: str, today: bool) -> str:
+    """A reel is watched later, so "আজ মঙ্গলবার" becomes "মঙ্গলবার". Any other "today", "yesterday" or "tomorrow" is only
+    safe on the day itself: for an older story the sentence is dropped (empty string)."""
+    sentence = TODAY_WORD.sub(r"\1", sentence)
+    if not today and RELATIVE.search(sentence):
+        return ""
+    return sentence
+
+
+def build_script(c: dict, cfg: dict, fixes: list, now=None) -> list:
     """[{'show': what the caption says, 'say': what the voice reads}]: the headline, up to three sentences of the
     publishers' summary, and a closing line. No outlet is named."""
     c2 = dict(cfg, social_summary_chars=int(cfg.get("reel_summary_chars", 330)))
@@ -114,8 +142,10 @@ def build_script(c: dict, cfg: dict, fixes: list) -> list:
     summary = social.summary_line(c, c2)
     if summary:
         # a publisher's summary is often cut off in the feed: a sentence with no ending mark is not read
-        parts += [end_mark(s) for s in sentences(summary, int(cfg.get("reel_summary_chars", 330)))
-                  if s[-1] in TERMINAL and len(s) >= 25]
+        today = written_today(c, now)
+        got = [timeless(s, today) for s in sentences(summary, int(cfg.get("reel_summary_chars", 330)))
+               if s[-1] in TERMINAL and len(s) >= 25]
+        parts += [end_mark(s) for s in got if s]
     out = [{"show": p, "say": for_voice(p, fixes)} for p in parts]
     out.append({"show": "আরও খবর বিয়ন্ড বাংলায়।", "say": "আরও খবর বিয়ন্ড বাংলায়।"})
     return [s for s in out if s["say"]]
@@ -527,7 +557,7 @@ def pick_and_make(clusters: list, cfg: dict, env: dict, now: datetime, lexicon, 
         if any(w in c["title"].lower() for w in skip):
             report["skipped"].append({**short, "why": "skip-word in the headline"})
             continue
-        script = build_script(c, cfg, fixes)
+        script = build_script(c, cfg, fixes, now)
         said = " ".join(s["show"] for s in script[1:-1])
         if len(script) < 3:
             report["skipped"].append({**short, "why": "no publisher summary to read"})
