@@ -64,5 +64,12 @@
   "cutout_max_drafts": 6,
   "card_design": "band",
   "cutout_post": true,
-  "cutout_tries_per_run": 2
+  "cutout_tries_per_run": 2,
+  "reel_draft_max": 2,
+  "reel_min_outlets": 3,
+  "reel_min_photos": 2,
+  "reel_max_photos": 5,
+  "reel_max_age_hours": 30,
+  "reel_voice": "bn-BD-NabanitaNeural",
+  "reel_providers": ["azure", "edge", "gtts"]
 }

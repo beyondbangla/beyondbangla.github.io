@@ -98,6 +98,17 @@ If Facebook refuses (for example the token expired), the run shows a yellow warn
 - If Instagram refuses, the Facebook post still stands. The run summary shows an "Instagram:" line with the reason and, for a missing permission, which permissions to add. A passing problem (network, Instagram's own trouble) is tried again on the next runs for up to 3 hours.
 - To switch it off, set `"instagram": false` in `config.json`.
 
+## Draft news reels
+
+A second workflow, `reel-drafts`, makes **draft** reels for the biggest stories of the day. It never posts anything.
+
+- It picks stories that three or more outlets carry, that have at least two usable photos, and that have a full publisher summary. It skips arrest, death and violence stories.
+- It reads the headline and the complete summary sentences in Bangla. It adds Bangla captions, a credit line with the photo outlets, and the Beyond Bangla end card.
+- Voice: Azure (if you add the secrets `AZURE_SPEECH_KEY` and `AZURE_SPEECH_REGION`), then Edge voice `bn-BD-NabanitaNeural`, then Google. The report says which one was used.
+- Results go to the `draft-reels` branch: `<id>.mp4`, `<id>.txt` (post text with hashtags) and `report.md`.
+- If the voice says a word wrongly, add a pair to `reel_voice.json`, for example `["মো:", "মোহাম্মদ"]`.
+- Settings are the `reel_*` keys in `config.json`. There is no posting step yet.
+
 ## How it works
 
 1. A GitHub Action wakes up twice an hour.
