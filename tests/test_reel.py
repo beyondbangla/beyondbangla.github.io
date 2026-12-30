@@ -54,6 +54,27 @@ class WordTests(unittest.TestCase):
         self.assertEqual(said[-1], "আরও খবর বিয়ন্ড বাংলায়।")
         self.assertFalse(any("o0" in s["show"] for s in script), "no outlet is named")
 
+    def test_today_words_are_made_timeless_or_dropped_for_an_older_story(self):
+        self.assertEqual(reel.timeless("সেলিমা রহমান আজ মঙ্গলবার ভোরে অসুস্থ হয়ে পড়েন।", False), "সেলিমা রহমান মঙ্গলবার ভোরে অসুস্থ হয়ে পড়েন।")
+        self.assertEqual(reel.timeless("গতকাল রাতে বৈঠক শেষে সিদ্ধান্ত হয়েছে।", False), "")
+        self.assertEqual(reel.timeless("গতকাল রাতে বৈঠক শেষে সিদ্ধান্ত হয়েছে।", True), "গতকাল রাতে বৈঠক শেষে সিদ্ধান্ত হয়েছে।")
+        self.assertEqual(reel.timeless("সকাল ৯টায় কালিগঞ্জে সভা শুরু হয় এবং শেষ হয়।", False), "সকাল ৯টায় কালিগঞ্জে সভা শুরু হয় এবং শেষ হয়।")  # সকাল, কালিগঞ্জ are not "কাল"
+
+    def test_a_story_is_from_today_by_the_dhaka_date_of_its_first_article(self):
+        c = {"articles": [{"pub": "2026-12-29T20:00:00+00:00"}, {"pub": "2026-12-30T05:00:00+00:00"}]}  # 02:00 on 30 Dec in Dhaka
+        self.assertTrue(reel.written_today(c, datetime(2026, 12, 30, 9, 0, tzinfo=timezone.utc)))
+        self.assertFalse(reel.written_today(c, datetime(2026, 12, 31, 9, 0, tzinfo=timezone.utc)))
+        self.assertFalse(reel.written_today({"articles": []}, NOW))
+
+    def test_the_script_for_an_older_story_does_not_say_today(self):
+        c = story(desc="সেলিমা রহমান আজ মঙ্গলবার ভোরে নিজ বাসায় অসুস্থ হয়ে পড়েন। গতকাল রাতেও তিনি সভায় অংশ নিয়েছিলেন বলে জানা গেছে।")
+        for a in c["articles"]:
+            a["pub"] = "2026-12-29T07:00:00+00:00"  # the day before NOW
+        said = " ".join(s["say"] for s in reel.build_script(c, CFG, reel.load_fixes(), NOW))
+        self.assertIn("মঙ্গলবার ভোরে", said)
+        self.assertNotIn("আজ", said)
+        self.assertNotIn("গতকাল", said)
+
     def test_without_a_summary_only_the_headline_and_closing_line_are_left(self):
         script = reel.build_script(story(desc=""), CFG, reel.load_fixes())
         self.assertEqual(len(script), 2)
