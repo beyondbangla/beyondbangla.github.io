@@ -4,6 +4,7 @@ name: reels-post
 # Three a day, from the biggest stories: about 14:00, 19:00 and 23:00 Dhaka time (config.json: reel_slots).
 # A run makes a reel for every slot that has come and has none yet today, so a late or missed run is made up for.
 # What was posted is kept on the "reels-posted" branch (reels.json), so nothing is posted twice.
+# A push that changes this file or the reel code runs it too: it only makes up for what is due, so nothing is posted twice.
 # Switch it off with "reel_post": false in config.json.
 
 on:
@@ -20,6 +21,8 @@ on:
     branches: [main]
     paths:
       - ".github/workflows/reels-post.yml"
+      - "aggregator/reel.py"
+      - "aggregator/social.py"
 
 permissions:
   contents: read
