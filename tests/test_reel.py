@@ -270,6 +270,45 @@ class DetailTests(unittest.TestCase):
         self.assertFalse(any("রাজিউন" in x for x in got))
         self.assertIn("মুক্তিযুদ্ধের সময় আহত যোদ্ধাদের চিকিৎসায় সিতারা বেগম অসামান্য অবদান রাখেন।", got)
 
+    def test_fit_length_keeps_everything_that_fits_speeds_up_a_little_and_then_drops_the_last_sentences(self):
+        fixed = lambda k: reel.LEAD + reel.TAIL + reel.GAP * (k - 1)
+        self.assertEqual(reel.fit_length([5.0, 8.0, 7.0], 32.0), (3, 1.0))                      # fits as it is
+        keep, speed = reel.fit_length([6.0, 12.0, 14.0], 32.0)                                  # 32 s + gaps: a little too long
+        self.assertEqual(keep, 3)
+        self.assertTrue(1.0 < speed <= 1.12)
+        self.assertLessEqual(sum([6.0, 12.0, 14.0]) / speed + fixed(3), 32.001)
+        self.assertEqual(reel.fit_length([6.0, 12.0, 14.0, 10.0, 9.0], 32.0)[0], 3)             # too long even faster: the last ones go
+        self.assertEqual(reel.fit_length([40.0, 5.0], 32.0), (1, 1.12))                         # the headline alone stays, as fast as allowed
+
+    def test_a_reel_is_never_longer_than_the_limit_and_its_text_lists_only_what_it_reads(self):
+        import io
+        from PIL import Image
+
+        def jpg(color):
+            b = io.BytesIO()
+            Image.new("RGB", (900, 600), color).save(b, "JPEG")
+            return b.getvalue()
+
+        def tone(text, path, cfg, env):
+            secs = max(1.2, len(text) * 0.12)   # a slow voice: the full script would run well over a minute
+            subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", f"sine=frequency=220:duration={secs}", "-q:a", "5", str(path)], check=True)
+
+        c = story("t2", desc=" ".join([
+            "রাজধানীর মতিঝিল এলাকায় সকাল থেকে সাধারণ মানুষের ভিড় দেখা গেছে এবং আয়োজকরা কম্বল বিতরণ শুরু করেন।",
+            "নেতাকর্মীরা দলীয় কার্যালয়ের সামনে সারিবদ্ধভাবে দাঁড়িয়ে স্মরণসভায় যোগ দেন।",
+            "সংগঠনের সভাপতি শীতার্ত মানুষের পাশে দাঁড়ানোর আহ্বান জানিয়ে দীর্ঘ বক্তব্য দেন।",
+            "জেলা প্রশাসন নিরাপত্তা জোরদারে বাড়তি সদস্য মোতায়েন করেছে।",
+            "অনুষ্ঠানে স্থানীয় ব্যবসায়ী ও শিক্ষকেরা অর্থ সহায়তা তুলে দেন।",
+            "সন্ধ্যায় মিলাদ ও দোয়া মাহফিলের মধ্য দিয়ে কর্মসূচি শেষ হয়।"]))
+        script = reel.build_script(c, CFG, reel.load_fixes())
+        self.assertGreaterEqual(len(script), 4)
+        photos = [(jpg((200, 40, 40)), "u1", "o0"), (jpg((40, 200, 40)), "u2", "o1")]
+        with tempfile.TemporaryDirectory() as tmp:
+            res = reel.make_reel(c, script, photos, dict(CFG, reel_providers=["fake"], reel_max_seconds=35), {}, {"o0": "এক"}, Path(tmp), NOW, providers={"fake": tone})
+        self.assertLessEqual(res["seconds"], 35.0)
+        self.assertLess(res["used"], len(script))
+        self.assertGreaterEqual(res["used"], 2)
+
     def test_a_caption_piece_never_shows_a_quote_mark_that_is_left_open(self):
         self.assertEqual(reel.balanced("প্রতীক’ খেতাবপ্রাপ্ত নারীর"), "প্রতীক খেতাবপ্রাপ্ত নারীর")
         self.assertEqual(reel.balanced("এক ‘বীর প্রতীক’ নারী"), "এক ‘বীর প্রতীক’ নারী")
