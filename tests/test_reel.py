@@ -458,8 +458,8 @@ class SlotTests(unittest.TestCase):
 class PostReelTests(unittest.TestCase):
     ENV = {"FB_PAGE_ID": "123", "FB_PAGE_TOKEN": "TOKEN"}
 
-    def run_post(self, clusters, now, state_dir, env=None, cfg_over=None, fb_error=None, ig_error=None, count=None, comment_error=False):
-        calls = {"fb": [], "ig": [], "comment": []}
+    def run_post(self, clusters, now, state_dir, env=None, cfg_over=None, fb_error=None, ig_error=None, count=None, comment_errors=(), seen_comments=()):
+        calls = {"fb": [], "ig": [], "comment": [], "look": []}
 
         def fake_make(c, script, ph, cfg, e, names, out_dir, when, providers=None, chrome=""):
             (Path(out_dir) / f"{c['id']}.mp4").write_bytes(b"video-" + c["id"].encode())
@@ -469,18 +469,24 @@ class PostReelTests(unittest.TestCase):
             calls["fb"].append((page, video, text))
             if fb_error:
                 raise fb_error
-            return {"id": f"vid-{video.decode()[6:]}", "post_id": "", "done": True}
+            return {"id": f"vid-{video.decode()[6:]}", "post_id": f"post-{video.decode()[6:]}", "done": True}
 
         def ig(page, token, video, text, version, ig_id, fb_video):
             calls["ig"].append((video, text, fb_video))
             if ig_error:
                 raise ig_error
-            return {"ig_id": "IG1", "media": f"m-{video.decode()[6:]}"}
+            return {"ig_id": "IG1", "media": f"m-{fb_video}"}
 
         def comment(target, token, text, version):
             calls["comment"].append((target, text))
-            if comment_error:
-                raise social.FBError(400, "no")
+            if target in comment_errors:
+                raise social.FBError(400, "(#12) singular statuses API is deprecated")
+
+        def look(target, token, text, version):
+            calls["look"].append(target)
+            if target in comment_errors:
+                raise social.FBError(400, "cannot look")
+            return (target, text) in seen_comments
 
         got = iter(range(100))
         photo = lambda url, ua, max_upscale=2.0: (b"img%d" % next(got), "jpeg")
@@ -490,7 +496,7 @@ class PostReelTests(unittest.TestCase):
                 mock.patch.object(reel.cutcard, "padded_sides", return_value=False), \
                 mock.patch.object(social, "hashtags", return_value=["#BeyondBangla"]):
             out = reel.post_reels(clusters, cfg, self.ENV if env is None else env, now, mock.Mock(), {}, Path(tmp), Path(state_dir), count=count,
-                                  meta={}, get_image=photo, reel_poster=fb, ig_poster=ig, commenter=comment, sleep=lambda s: None)
+                                  meta={}, get_image=photo, reel_poster=fb, ig_poster=ig, commenter=comment, checker=look)
         return out, calls
 
     def stories(self):
@@ -510,14 +516,14 @@ class PostReelTests(unittest.TestCase):
             self.assertEqual(calls["ig"][0][2], "vid-a")                              # Instagram may fetch the video from Facebook
             self.assertIn("বিস্তারিত কমেন্টে।", calls["fb"][0][2])
             self.assertIn("বিস্তারিত: beyondbangla.github.io", calls["ig"][0][1])   # no clickable link on Instagram: the site is named
-            self.assertEqual([c[0] for c in calls["comment"]], ["vid-a", "vid-b"])
+            self.assertEqual([c[0] for c in calls["comment"]], ["vid-a", "vid-b"])         # the comment goes on the video
             self.assertTrue(all("/story/" in c[1] for c in calls["comment"]))
             saved = reel.read_posted(st)["posted"]
-            self.assertEqual([(p["id"], p["fb"], p["ig"]) for p in saved], [("a", "vid-a", "m-a"), ("b", "vid-b", "m-b")])
+            self.assertEqual([(p["id"], p["fb"], p["ig"]) for p in saved], [("a", "vid-a", "m-vid-a"), ("b", "vid-b", "m-vid-b")])
             # the same moment again: nothing is due any more, and nothing is posted twice
             again, calls2 = self.run_post(self.stories(), dhaka(20, 20), st)
             self.assertEqual((again["posted"], calls2["fb"]), ([], []))
-            self.assertIn("no reel is due", again["note"])
+            self.assertIn("no new reel is due", again["note"])
             # the 23:00 slot makes the third, from a story that is not yet posted
             third, _ = self.run_post(self.stories(), dhaka(22, 45), st)
             self.assertEqual([p["id"] for p in third["posted"]], ["c"])
@@ -551,18 +557,69 @@ class PostReelTests(unittest.TestCase):
             out2, calls2 = self.run_post(self.stories(), dhaka(14, 30), st)
             self.assertEqual(calls2["fb"], [])
 
-    def test_a_passing_instagram_trouble_is_tried_once_more(self):
+    def test_a_reel_instagram_did_not_take_is_tried_again_later_from_the_address_on_facebook(self):
         with tempfile.TemporaryDirectory() as st:
-            out, calls = self.run_post(self.stories(), dhaka(14, 5), st, ig_error=social.FBError(0, "network problem"))
-            self.assertEqual(len(calls["ig"]), 2)
+            out, calls = self.run_post(self.stories(), dhaka(14, 5), st, ig_error=social.FBError(0, "ERROR 2207076"))
+            self.assertEqual(len(calls["ig"]), 1)
+            self.assertEqual(reel.read_posted(st)["posted"][0]["ig_tries"], 1)
+            # the next run (nothing new is due): the retry has no file, only the reel's id on Facebook, and it works now
+            out2, calls2 = self.run_post(self.stories(), dhaka(14, 40), st)
+            self.assertEqual([(c[0], c[2]) for c in calls2["ig"]], [(None, "vid-a")])
+            self.assertIn("বিস্তারিত: beyondbangla.github.io", calls2["ig"][0][1])
+            self.assertEqual(calls2["fb"], [])
+            rec = reel.read_posted(st)["posted"][0]
+            self.assertEqual(rec["ig"], "m-vid-a")
+            self.assertNotIn("ig_error", rec)
+            # taken: it is not tried a third time
+            _, calls3 = self.run_post(self.stories(), dhaka(15, 40), st)
+            self.assertEqual(calls3["ig"], [])
 
-    def test_a_failed_link_comment_is_kept_and_tried_again_at_the_next_run(self):
+    def test_instagram_is_tried_at_most_four_times_and_not_after_twelve_hours(self):
         with tempfile.TemporaryDirectory() as st:
-            self.run_post(self.stories(), dhaka(14, 5), st, comment_error=True)
-            self.assertTrue(reel.read_posted(st)["posted"][0]["link_pending"])
-            _, calls = self.run_post(self.stories(), dhaka(14, 40), st)
-            self.assertEqual(len(calls["comment"]), 1)
+            self.run_post(self.stories(), dhaka(14, 5), st, ig_error=social.FBError(0, "no"))
+            for h in (15, 16, 17):
+                self.run_post(self.stories(), dhaka(h, 5), st, ig_error=social.FBError(0, "no"))
+            self.assertEqual(reel.read_posted(st)["posted"][0]["ig_tries"], 4)
+            _, calls = self.run_post(self.stories(), dhaka(18, 5), st, ig_error=social.FBError(0, "no"))
+            self.assertEqual(calls["ig"], [])
+
+    def test_the_link_comment_goes_on_the_video_and_a_failure_on_one_place_falls_back_to_the_other(self):
+        with tempfile.TemporaryDirectory() as st:
+            _, calls = self.run_post(self.stories(), dhaka(14, 5), st)
+            self.assertEqual([c[0] for c in calls["comment"]], ["vid-a"])
             self.assertFalse(reel.read_posted(st)["posted"][0]["link_pending"])
+        with tempfile.TemporaryDirectory() as st:
+            _, calls = self.run_post(self.stories(), dhaka(14, 5), st, comment_errors=("vid-a",))
+            self.assertEqual([c[0] for c in calls["comment"]], ["vid-a", "post-a"])
+            self.assertFalse(reel.read_posted(st)["posted"][0]["link_pending"])
+
+    def test_a_link_comment_that_fails_everywhere_is_kept_pending_and_tried_again_without_doubling_it(self):
+        with tempfile.TemporaryDirectory() as st:
+            out, _ = self.run_post(self.stories(), dhaka(14, 5), st, comment_errors=("vid-a", "post-a"))
+            self.assertTrue(reel.read_posted(st)["posted"][0]["link_pending"])
+            self.assertTrue(any("did not go through" in p for p in out["problems"]))
+            link = reel.read_posted(st)["posted"][0]["link"]
+            # a retry that finds the comment already there only marks it done
+            _, calls = self.run_post(self.stories(), dhaka(14, 40), st, seen_comments=(("vid-a", link),))
+            self.assertEqual(calls["comment"], [])
+            self.assertFalse(reel.read_posted(st)["posted"][0]["link_pending"])
+
+    def test_a_retry_that_cannot_look_at_the_comments_posts_nothing(self):
+        with tempfile.TemporaryDirectory() as st:
+            self.run_post(self.stories(), dhaka(14, 5), st, comment_errors=("vid-a", "post-a"))
+            _, calls = self.run_post(self.stories(), dhaka(14, 40), st, comment_errors=("vid-a", "post-a"))
+            self.assertEqual(calls["comment"], [])                                       # it could not look, so it does not risk a second comment
+            self.assertTrue(reel.read_posted(st)["posted"][0]["link_pending"])
+
+    def test_an_old_record_without_the_caption_still_gets_an_instagram_text(self):
+        old = {"id": "z", "t": dhaka(14, 1).isoformat(), "title": "পুরোনো খবর", "urls": [], "fb": "vid-z", "link": "বিস্তারিত: x", "link_pending": False,
+               "ig_error": "ERROR"}
+        with tempfile.TemporaryDirectory() as st:
+            reel.write_posted(Path(st), {"posted": [old], "failed": {}}, dhaka(14, 2))
+            _, calls = self.run_post(self.stories(), dhaka(14, 30), st)
+            self.assertEqual(calls["ig"][0][2], "vid-z")
+            self.assertIn("পুরোনো খবর", calls["ig"][0][1])
+            self.assertIn("#BeyondBangla", calls["ig"][0][1])
 
     def test_nothing_is_made_when_posting_is_off_or_there_is_no_token(self):
         with tempfile.TemporaryDirectory() as st:
@@ -624,31 +681,54 @@ class MetaCallTests(unittest.TestCase):
         res, _ = self.run_calls(lambda: social.post_reel("P1", "TOK", b"x", "t", sleep=lambda s: None), replies)
         self.assertEqual((res["id"], res["post_id"], res["done"]), ("V1", "PP", False))
 
-    def test_an_instagram_reel_is_uploaded_to_instagram_then_published_when_it_is_ready(self):
-        replies = [{"id": "C1", "uri": "https://rupload.facebook.com/ig-api-upload/v25.0/C1"}, {"success": True},
-                   {"status_code": "IN_PROGRESS"}, {"status_code": "FINISHED"}, {"id": "M1"}]
-        res, seen = self.run_calls(lambda: social.instagram_reel("IG1", "TOK", b"MP4DATA", "cap", sleep=lambda s: None), replies)
+    def test_an_instagram_reel_is_first_given_the_address_of_the_video_on_facebook_then_published_when_ready(self):
+        replies = [{"id": "C1"}, {"status_code": "IN_PROGRESS"}, {"status_code": "FINISHED"}, {"id": "M1"}]
+        res, seen = self.run_calls(lambda: social.instagram_reel("IG1", "TOK", b"MP4DATA", "cap", sleep=lambda s: None,
+                                                                 source=lambda: "https://video.example/v.mp4"), replies)
         self.assertEqual(res, {"id": "M1"})
         self.assertIn(b"media_type=REELS", seen[0][1])
-        self.assertIn(b"upload_type=resumable", seen[0][1])
+        self.assertIn(b"video_url=https%3A%2F%2Fvideo.example%2Fv.mp4", seen[0][1])
         self.assertIn(b"share_to_feed=true", seen[0][1])
-        self.assertEqual((seen[1][0], seen[1][1], seen[1][2]["file_size"]), ("https://rupload.facebook.com/ig-api-upload/v25.0/C1", b"MP4DATA", "7"))
-        self.assertIn("C1?fields=status_code", seen[2][0])
-        self.assertTrue(seen[4][0].endswith("/IG1/media_publish"))
-        self.assertIn(b"creation_id=C1", seen[4][1])
+        self.assertNotIn(b"upload_type", seen[0][1])
+        self.assertIn("C1?fields=status_code", seen[1][0])
+        self.assertTrue(seen[3][0].endswith("/IG1/media_publish"))
+        self.assertIn(b"creation_id=C1", seen[3][1])
 
-    def test_if_instagram_refuses_the_direct_upload_the_video_address_from_facebook_is_used(self):
-        replies = [social.FBError(400, "resumable upload is not allowed", 100), {"id": "C2"}, {"status_code": "FINISHED"}, {"id": "M2"}]
-        res, seen = self.run_calls(lambda: social.instagram_reel("IG1", "TOK", b"x", "cap", sleep=lambda s: None, source=lambda: "https://video.example/v.mp4"), replies)
+    def test_if_instagram_cannot_take_the_address_the_file_itself_is_uploaded(self):
+        replies = [{"id": "C1"}, {"status_code": "ERROR", "status": "Error: 2207076"},
+                   {"id": "C2", "uri": "https://rupload.facebook.com/ig-api-upload/v25.0/C2"}, {"success": True}, {"status_code": "FINISHED"}, {"id": "M2"}]
+        res, seen = self.run_calls(lambda: social.instagram_reel("IG1", "TOK", b"MP4DATA", "cap", sleep=lambda s: None,
+                                                                 source=lambda: "https://video.example/v.mp4"), replies)
         self.assertEqual(res, {"id": "M2"})
-        self.assertIn(b"video_url=https%3A%2F%2Fvideo.example%2Fv.mp4", seen[1][1])
-        self.assertNotIn(b"upload_type", seen[1][1])
+        self.assertIn(b"upload_type=resumable", seen[2][1])
+        self.assertEqual((seen[3][0], seen[3][1], seen[3][2]["file_size"], seen[3][2]["Authorization"]),
+                         ("https://rupload.facebook.com/ig-api-upload/v25.0/C2", b"MP4DATA", "7", "OAuth TOK"))
+        self.assertIn(b"creation_id=C2", seen[5][1])
 
-    def test_instagram_saying_error_while_preparing_the_reel_raises_with_its_words(self):
-        replies = [{"id": "C1", "uri": "u"}, {"success": True}, {"status_code": "ERROR", "status": "Error: video codec"}]
+    def test_a_retry_without_the_file_uses_only_the_address(self):
+        replies = [{"id": "C1"}, {"status_code": "ERROR", "status": "Error: 2207076"}]
         with self.assertRaises(social.FBError) as cm:
-            self.run_calls(lambda: social.instagram_reel("IG1", "TOK", b"x", "cap", sleep=lambda s: None), replies)
-        self.assertIn("video codec", str(cm.exception))
+            self.run_calls(lambda: social.instagram_reel("IG1", "TOK", None, "cap", sleep=lambda s: None, source=lambda: "https://v.example/v.mp4"), replies)
+        self.assertIn("by address", str(cm.exception))
+        self.assertNotIn("by upload", str(cm.exception))
+
+    def test_when_both_ways_fail_the_error_tells_the_reason_of_each_and_a_token_problem_stops_at_once(self):
+        replies = [social.FBError(400, "no address", 100), {"id": "C2", "uri": "u"}, {"success": True}, {"status_code": "ERROR", "status": "Error: 2207076"}]
+        with self.assertRaises(social.FBError) as cm:
+            self.run_calls(lambda: social.instagram_reel("IG1", "TOK", b"x", "cap", sleep=lambda s: None, source=lambda: "https://v.example/v.mp4"), replies)
+        self.assertIn("by address: no address", str(cm.exception))
+        self.assertIn("by upload: Instagram could not take the reel (ERROR: Error: 2207076)", str(cm.exception))
+        replies = [social.FBError(400, "token", 190)]
+        with self.assertRaises(social.FBError) as cm:
+            self.run_calls(lambda: social.instagram_reel("IG1", "TOK", b"x", "cap", sleep=lambda s: None, source=lambda: "https://v.example/v.mp4"), replies)
+        self.assertEqual(cm.exception.code, 190)
+        self.assertEqual(replies, [])                                                  # the file way was not tried
+
+    def test_comments_of_a_video_can_be_looked_at_to_avoid_a_second_one(self):
+        replies = [{"data": [{"message": "other"}, {"message": "বিস্তারিত: https://x/y.html"}]}, {"data": []}]
+        res, seen = self.run_calls(lambda: (social.has_comment("V1", "TOK", "বিস্তারিত: https://x/y.html"), social.has_comment("V1", "TOK", "z")), replies)
+        self.assertEqual(res, (True, False))
+        self.assertIn("V1/comments?", seen[0][0])
 
 
 @unittest.skipUnless(importlib.util.find_spec("PIL"), "needs pillow")
