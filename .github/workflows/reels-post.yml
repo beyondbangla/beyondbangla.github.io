@@ -5,6 +5,8 @@ name: reels-post
 # A run makes a reel for every slot that has come and has none yet today, so a late or missed run is made up for.
 # What was posted is kept on the "reels-posted" branch (reels.json), so nothing is posted twice.
 # A push that changes this file or the reel code runs it too: it only makes up for what is due, so nothing is posted twice.
+# Instagram cannot fetch a video from Facebook's servers, so the video is put on the reels-posted branch for a moment
+# and Instagram reads it from raw.githubusercontent.com. It is removed again at once.
 # Switch it off with "reel_post": false in config.json.
 
 on:
@@ -75,6 +77,7 @@ jobs:
           AZURE_SPEECH_KEY: ${{ secrets.AZURE_SPEECH_KEY }}
           AZURE_SPEECH_REGION: ${{ secrets.AZURE_SPEECH_REGION }}
           COUNT: ${{ github.event.inputs.count }}
+          GH_TOKEN: ${{ github.token }}      # lets the reel code put a video on the public branch for Instagram
         run: |
           mkdir -p reel_state
           if [ -n "$COUNT" ]; then
