@@ -458,8 +458,8 @@ class SlotTests(unittest.TestCase):
 class PostReelTests(unittest.TestCase):
     ENV = {"FB_PAGE_ID": "123", "FB_PAGE_TOKEN": "TOKEN"}
 
-    def run_post(self, clusters, now, state_dir, env=None, cfg_over=None, fb_error=None, ig_error=None, count=None, comment_errors=(), seen_comments=()):
-        calls = {"fb": [], "ig": [], "comment": [], "look": []}
+    def run_post(self, clusters, now, state_dir, env=None, cfg_over=None, fb_error=None, ig_error=None, count=None, comment_errors=(), seen_comments=(), hoster=None, call_hosts=False):
+        calls = {"fb": [], "ig": [], "comment": [], "look": [], "hosts": []}
 
         def fake_make(c, script, ph, cfg, e, names, out_dir, when, providers=None, chrome=""):
             (Path(out_dir) / f"{c['id']}.mp4").write_bytes(b"video-" + c["id"].encode())
@@ -471,8 +471,11 @@ class PostReelTests(unittest.TestCase):
                 raise fb_error
             return {"id": f"vid-{video.decode()[6:]}", "post_id": f"post-{video.decode()[6:]}", "done": True}
 
-        def ig(page, token, video, text, version, ig_id, fb_video):
+        def ig(page, token, video, text, version, ig_id, fb_video, hosts=None):
             calls["ig"].append((video, text, fb_video))
+            calls["hosts"].append(hosts)
+            for _label, give in (hosts or []) if call_hosts else []:
+                give()
             if ig_error:
                 raise ig_error
             return {"ig_id": "IG1", "media": f"m-{fb_video}"}
@@ -496,7 +499,8 @@ class PostReelTests(unittest.TestCase):
                 mock.patch.object(reel.cutcard, "padded_sides", return_value=False), \
                 mock.patch.object(social, "hashtags", return_value=["#BeyondBangla"]):
             out = reel.post_reels(clusters, cfg, self.ENV if env is None else env, now, mock.Mock(), {}, Path(tmp), Path(state_dir), count=count,
-                                  meta={}, get_image=photo, reel_poster=fb, ig_poster=ig, commenter=comment, checker=look)
+                                  meta={}, get_image=photo, reel_poster=fb, ig_poster=ig, commenter=comment, checker=look, hoster=hoster,
+                                  downloader=lambda url: b"copy-of-" + url.encode())
         return out, calls
 
     def stories(self):
@@ -582,6 +586,67 @@ class PostReelTests(unittest.TestCase):
             self.assertEqual(reel.read_posted(st)["posted"][0]["ig_tries"], 4)
             _, calls = self.run_post(self.stories(), dhaka(18, 5), st, ig_error=social.FBError(0, "no"))
             self.assertEqual(calls["ig"], [])
+
+    def test_with_a_hoster_instagram_gets_public_addresses_of_the_file_and_of_the_facebook_copy_and_nothing_stays_on_the_site(self):
+        with tempfile.TemporaryDirectory() as st:
+            hosted = []
+
+            def hoster(name, data):
+                (Path(st) / reel.HOST_DIR).mkdir(exist_ok=True)
+                (Path(st) / reel.HOST_DIR / name).write_bytes(data)
+                hosted.append((name, data))
+                return f"https://raw.example/{name}"
+
+            with mock.patch.object(social, "video_source", return_value="https://fb.example/v.mp4"):
+                out, calls = self.run_post(self.stories(), dhaka(14, 5), st, hoster=hoster, call_hosts=True)
+            self.assertEqual([h[0] for h in calls["hosts"][0]], ["hosted file", "hosted copy from Facebook"])
+            self.assertEqual(hosted, [("a.mp4", b"video-a"), ("a-fb.mp4", b"copy-of-https://fb.example/v.mp4")])
+            self.assertFalse((Path(st) / reel.HOST_DIR).exists())                                # removed after the try: the next save drops it
+            self.assertEqual(out["problems"], [])
+
+    def test_a_retry_has_no_file_so_only_the_facebook_copy_is_offered(self):
+        with tempfile.TemporaryDirectory() as st:
+            self.run_post(self.stories(), dhaka(14, 5), st, ig_error=social.FBError(0, "ERROR 2207076"), hoster=lambda n, d: "u")
+            _, calls = self.run_post(self.stories(), dhaka(14, 40), st, hoster=lambda n, d: "u")
+            self.assertEqual([(c[0], c[2]) for c in calls["ig"]], [(None, "vid-a")])
+            self.assertEqual([h[0] for h in calls["hosts"][0]], ["hosted copy from Facebook"])
+
+    def test_without_a_hoster_the_old_way_is_kept(self):
+        with tempfile.TemporaryDirectory() as st:
+            _, calls = self.run_post(self.stories(), dhaka(14, 5), st)
+            self.assertEqual(calls["hosts"], [None])
+
+    def test_the_hoster_puts_the_file_on_the_branch_and_waits_until_it_can_be_read(self):
+        with tempfile.TemporaryDirectory() as st:
+            saved, asked = [], iter([False, False, True])
+            host = reel.make_hoster(Path(st), "o/r", saver=lambda: saved.append(sorted(p.name for p in (Path(st) / "hosted").iterdir())),
+                                    probe=lambda url: next(asked), sleep=lambda s: None)
+            self.assertEqual(host("a.mp4", b"x"), "https://raw.githubusercontent.com/o/r/reels-posted/hosted/a.mp4")
+            self.assertEqual(saved, [["a.mp4"]])                                                # the file was there when the branch was saved
+            self.assertEqual((Path(st) / "hosted" / "a.mp4").read_bytes(), b"x")
+            never = reel.make_hoster(Path(st), "o/r", saver=lambda: None, probe=lambda url: False, sleep=lambda s: None, tries=3)
+            with self.assertRaises(social.FBError) as cm:
+                never("b.mp4", b"y")
+            self.assertIn("cannot be read", str(cm.exception))
+            failing = reel.make_hoster(Path(st), "o/r", saver=mock.Mock(side_effect=subprocess.CalledProcessError(1, "git")), probe=lambda url: True)
+            with self.assertRaises(social.FBError) as cm:
+                failing("c.mp4", b"z")
+            self.assertIn("could not put the video on the site", str(cm.exception))
+
+    def test_reachable_reads_two_bytes_and_says_no_on_any_failure(self):
+        class Resp:
+            status = 206
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+        seen = []
+        def ok(req, timeout=0):
+            seen.append(req.get_header("Range"))
+            return Resp()
+        self.assertTrue(reel.reachable("https://x/y.mp4", opener=ok))
+        self.assertEqual(seen, ["bytes=0-1"])
+        def boom(req, timeout=0):
+            raise OSError("down")
+        self.assertFalse(reel.reachable("https://x/y.mp4", opener=boom))
 
     def test_the_link_comment_goes_on_the_video_and_a_failure_on_one_place_falls_back_to_the_other(self):
         with tempfile.TemporaryDirectory() as st:
@@ -723,6 +788,37 @@ class MetaCallTests(unittest.TestCase):
             self.run_calls(lambda: social.instagram_reel("IG1", "TOK", b"x", "cap", sleep=lambda s: None, source=lambda: "https://v.example/v.mp4"), replies)
         self.assertEqual(cm.exception.code, 190)
         self.assertEqual(replies, [])                                                  # the file way was not tried
+
+    def test_public_addresses_are_tried_in_order_before_the_file(self):
+        replies = [{"id": "C1"}, {"status_code": "ERROR", "status": "Error: 2207076"}, {"id": "C2"}, {"status_code": "FINISHED"}, {"id": "M3"}]
+        res, seen = self.run_calls(lambda: social.instagram_reel("IG1", "TOK", b"MP4DATA", "cap", sleep=lambda s: None,
+                                                                 sources=[("hosted file", lambda: "https://raw.example/a.mp4"),
+                                                                          ("hosted copy", lambda: "https://raw.example/a-fb.mp4")]), replies)
+        self.assertEqual(res, {"id": "M3"})
+        self.assertIn(b"video_url=https%3A%2F%2Fraw.example%2Fa.mp4", seen[0][1])
+        self.assertIn(b"video_url=https%3A%2F%2Fraw.example%2Fa-fb.mp4", seen[2][1])
+        self.assertIn(b"creation_id=C2", seen[4][1])
+        self.assertTrue(all(b"upload_type" not in s[1] for s in seen if s[1]))              # the file was not needed
+
+    def test_when_every_way_fails_the_error_names_each_one(self):
+        replies = [{"id": "C1"}, {"status_code": "ERROR", "status": "E1"}, {"id": "C3", "uri": "u"}, {"success": True}, {"status_code": "ERROR", "status": "E3"}]
+        with self.assertRaises(social.FBError) as cm:
+            self.run_calls(lambda: social.instagram_reel("IG1", "TOK", b"x", "cap", sleep=lambda s: None,
+                                                         sources=[("hosted file", lambda: "https://raw.example/a.mp4"),
+                                                                  ("hosted copy", lambda: (_ for _ in ()).throw(social.FBError(0, "no copy")))]), replies)
+        text = str(cm.exception)
+        self.assertIn("hosted file: Instagram could not take the reel (ERROR: E1)", text)
+        self.assertIn("hosted copy: no copy", text)
+        self.assertIn("by upload: Instagram could not take the reel (ERROR: E3)", text)
+
+    def test_given_hosts_the_address_on_facebook_is_not_used(self):
+        with mock.patch.object(social, "instagram_reel", return_value={"id": "M"}) as ir, \
+                mock.patch.object(social, "video_source", side_effect=AssertionError("must not be asked")):
+            hosts = [("hosted file", lambda: "u")]
+            res = social.post_instagram_reel("P", "TOK", b"v", "t", ig_id="IG1", fb_video_id="V1", hosts=hosts)
+        self.assertEqual(res, {"ig_id": "IG1", "media": "M"})
+        self.assertIsNone(ir.call_args.kwargs["source"])
+        self.assertEqual(ir.call_args.kwargs["sources"], hosts)
 
     def test_comments_of_a_video_can_be_looked_at_to_avoid_a_second_one(self):
         replies = [{"data": [{"message": "other"}, {"message": "বিস্তারিত: https://x/y.html"}]}, {"data": []}]
