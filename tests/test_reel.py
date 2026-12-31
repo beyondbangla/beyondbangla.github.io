@@ -7,7 +7,7 @@ import subprocess
 import tempfile
 import unittest
 import wave
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
@@ -245,7 +245,21 @@ class DetailTests(unittest.TestCase):
         c["articles"][3].pop("desc", None)
         for a, t in zip(c["articles"], ["থার্টি ফার্স্ট নাইটে আতশবাজি নিষিদ্ধ, ১১ নির্দেশনা ডিএমপির", "থার্টি ফার্স্ট নাইটে ১১ নির্দেশনা ডিএমপির", "ডিএমপির নির্দেশনা", "অন্য খবর"]):
             a["title"] = t
+        c["cat"] = "national"   # a political story takes its sentences from one outlet only (see the test below)
         return c
+
+    def test_a_political_story_takes_all_its_sentences_from_one_outlet(self):
+        c = self.cluster()
+        c["cat"] = "politics"
+        got, _ = reel.summary_sentences(c, CFG, {}, NOW)
+        first = ["থার্টি ফার্স্ট নাইট উপলক্ষে ঢাকায় ১১ দফা নির্দেশনা জারি করেছে ডিএমপি।", "আতশবাজি ও ফানুস ওড়ানো নিষিদ্ধ করা হয়েছে।"]
+        self.assertEqual(got, first)                                       # the best-matching outlet's summary, nothing from the others
+        self.assertFalse(any("রাত ৮টার পর" in x for x in got))
+        again, _ = reel.summary_sentences(c, dict(CFG, reel_one_source_cats=[]), {}, NOW)
+        self.assertIn("রাত ৮টার পর রাজধানীর সড়কে বিশেষ নজরদারি থাকবে।", again)   # switched off in config: mixed as before
+        c["articles"][0]["desc"] = "একটি ছোট বাক্য।"                            # the first outlet has too little: the next one that has enough is used
+        got2, _ = reel.summary_sentences(c, CFG, {}, NOW)
+        self.assertTrue(got2 and all(x in c["articles"][1]["desc"] for x in got2))
 
     def test_sentences_of_several_outlets_are_joined_without_repeating_a_fact_or_leaning_on_a_missing_sentence(self):
         got, why = reel.summary_sentences(self.cluster(), CFG, {}, NOW)
@@ -264,6 +278,7 @@ class DetailTests(unittest.TestCase):
         self.assertEqual(reel.without_dua("ইন্নালিল্লাহি ও\u09dfাইন্না ইলাইহি রাজিউন।"), "")   # য় as one sign, as some feeds write it
         self.assertEqual(reel.without_dua("জানাজা বাদ জোহর ঢাকায় অনুষ্ঠিত হবে।"), "জানাজা বাদ জোহর ঢাকায় অনুষ্ঠিত হবে।")
         c = story("p", title="বীর প্রতীক ডা. সিতারা বেগম আর নেই", n=3, desc=None)
+        c["cat"] = "national"
         c["articles"][0]["desc"] = "বীর প্রতীক ডা. সিতারা বেগম যুক্তরাষ্ট্রের ওয়াশিংটনের একটি হাসপাতালে মারা গেছেন ইন্না লিল্লাহি ওয়া ইন্না ইলাহি রাজিউন।"
         c["articles"][1]["desc"] = "ইন্নালিল্লাহি ওয়াইন্না ইলাইহি রাজিউন। মুক্তিযুদ্ধের সময় আহত যোদ্ধাদের চিকিৎসায় সিতারা বেগম অসামান্য অবদান রাখেন।"
         got, _ = reel.summary_sentences(c, CFG, {}, NOW)
@@ -416,6 +431,253 @@ class PickTests(unittest.TestCase):
         self.assertEqual(made, [])
         self.assertEqual(len(rep["problems"]), 1)
         self.assertIn("voice failed", rep["problems"][0])
+
+
+def dhaka(h, m, day=31):
+    """A moment in Dhaka time (UTC+6) on 31 December 2026, as a UTC datetime."""
+    return datetime(2026, 12, day, h, m, tzinfo=timezone(timedelta(hours=6))).astimezone(timezone.utc)
+
+
+class SlotTests(unittest.TestCase):
+    def test_slots_that_have_come_count_and_one_a_few_minutes_away_counts_too(self):
+        due = lambda h, m: reel.slots_due(dhaka(h, m), CFG)
+        self.assertEqual([due(13, 30), due(13, 45), due(14, 5), due(18, 30), due(18, 45), due(20, 5), due(22, 30), due(22, 45), due(23, 59)],
+                         [0, 1, 1, 1, 2, 2, 2, 3, 3])
+
+    def test_the_number_of_reels_wanted_is_the_slots_without_a_reel_today_and_a_given_count_wins(self):
+        state = {"posted": [], "failed": {}}
+        self.assertEqual(reel.reels_wanted(state, dhaka(20, 5), CFG), 2)                       # two slots came, none posted: the "now" case
+        state["posted"].append({"id": "a", "t": dhaka(20, 10).isoformat(), "urls": []})
+        self.assertEqual(reel.reels_wanted(state, dhaka(20, 15), CFG), 1)
+        self.assertEqual(reel.reels_wanted(state, dhaka(22, 50), CFG), 2)                      # the 23:00 slot has come
+        self.assertEqual(reel.reels_wanted(state, dhaka(10, 0, day=31), CFG, count=0), 0)
+        self.assertEqual(reel.reels_wanted(state, dhaka(10, 0), CFG, count=3), 3)
+        self.assertEqual(reel.reels_wanted(state, dhaka(14, 0) + timedelta(days=1), CFG), 1)   # a new day starts again from zero
+
+
+class PostReelTests(unittest.TestCase):
+    ENV = {"FB_PAGE_ID": "123", "FB_PAGE_TOKEN": "TOKEN"}
+
+    def run_post(self, clusters, now, state_dir, env=None, cfg_over=None, fb_error=None, ig_error=None, count=None, comment_error=False):
+        calls = {"fb": [], "ig": [], "comment": []}
+
+        def fake_make(c, script, ph, cfg, e, names, out_dir, when, providers=None, chrome=""):
+            (Path(out_dir) / f"{c['id']}.mp4").write_bytes(b"video-" + c["id"].encode())
+            return {"file": f"{c['id']}.mp4", "seconds": 31.0, "voice": "fake", "used": len(script)}
+
+        def fb(page, token, video, text, version):
+            calls["fb"].append((page, video, text))
+            if fb_error:
+                raise fb_error
+            return {"id": f"vid-{video.decode()[6:]}", "post_id": "", "done": True}
+
+        def ig(page, token, video, text, version, ig_id, fb_video):
+            calls["ig"].append((video, text, fb_video))
+            if ig_error:
+                raise ig_error
+            return {"ig_id": "IG1", "media": f"m-{video.decode()[6:]}"}
+
+        def comment(target, token, text, version):
+            calls["comment"].append((target, text))
+            if comment_error:
+                raise social.FBError(400, "no")
+
+        got = iter(range(100))
+        photo = lambda url, ua, max_upscale=2.0: (b"img%d" % next(got), "jpeg")
+        cfg = dict(CFG, **(cfg_over or {}))
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(reel, "make_reel", fake_make), \
+                mock.patch.object(reel, "ahash", side_effect=lambda d: int.from_bytes(d[-1:], "big") * 0x0101010101010101 % (1 << 64)), \
+                mock.patch.object(reel.cutcard, "padded_sides", return_value=False), \
+                mock.patch.object(social, "hashtags", return_value=["#BeyondBangla"]):
+            out = reel.post_reels(clusters, cfg, self.ENV if env is None else env, now, mock.Mock(), {}, Path(tmp), Path(state_dir), count=count,
+                                  meta={}, get_image=photo, reel_poster=fb, ig_poster=ig, commenter=comment, sleep=lambda s: None)
+        return out, calls
+
+    def stories(self):
+        late = "2026-12-31T05:00:00+00:00"
+        out = [story("a", n=9, latest=late), story("b", n=7, latest=late), story("c", n=5, latest=late)]
+        for c in out:   # three different stories have different article links
+            for a in c["articles"]:
+                a["url"] = a["url"].replace("example/x", f"example/{c['id']}")
+        return out
+
+    def test_the_due_reels_are_made_biggest_story_first_and_posted_once_to_both_places(self):
+        with tempfile.TemporaryDirectory() as st:
+            out, calls = self.run_post(self.stories(), dhaka(20, 5), st)
+            self.assertEqual([p["id"] for p in out["posted"]], ["a", "b"])             # 14:00 and 19:00 came: two reels now
+            self.assertEqual([c[1] for c in calls["fb"]], [b"video-a", b"video-b"])
+            self.assertEqual([c[0] for c in calls["ig"]], [b"video-a", b"video-b"])
+            self.assertEqual(calls["ig"][0][2], "vid-a")                              # Instagram may fetch the video from Facebook
+            self.assertIn("বিস্তারিত কমেন্টে।", calls["fb"][0][2])
+            self.assertIn("বিস্তারিত: beyondbangla.github.io", calls["ig"][0][1])   # no clickable link on Instagram: the site is named
+            self.assertEqual([c[0] for c in calls["comment"]], ["vid-a", "vid-b"])
+            self.assertTrue(all("/story/" in c[1] for c in calls["comment"]))
+            saved = reel.read_posted(st)["posted"]
+            self.assertEqual([(p["id"], p["fb"], p["ig"]) for p in saved], [("a", "vid-a", "m-a"), ("b", "vid-b", "m-b")])
+            # the same moment again: nothing is due any more, and nothing is posted twice
+            again, calls2 = self.run_post(self.stories(), dhaka(20, 20), st)
+            self.assertEqual((again["posted"], calls2["fb"]), ([], []))
+            self.assertIn("no reel is due", again["note"])
+            # the 23:00 slot makes the third, from a story that is not yet posted
+            third, _ = self.run_post(self.stories(), dhaka(22, 45), st)
+            self.assertEqual([p["id"] for p in third["posted"]], ["c"])
+
+    def test_a_story_that_shares_an_article_with_a_posted_one_is_not_made_again(self):
+        with tempfile.TemporaryDirectory() as st:
+            late = "2026-12-31T05:00:00+00:00"
+            self.run_post([story("a", n=9, latest=late)], dhaka(14, 5), st)
+            twin = story("a2", n=9, latest=late)       # a new id for the same stories (the same article links)
+            out, calls = self.run_post([twin, story("z", n=4, latest=late, title="অন্য একটি খবর নিয়ে আলোচনা")], dhaka(20, 5), st)
+            self.assertNotIn("a2", [p["id"] for p in out["posted"]])
+
+    def test_facebook_refusing_a_reel_is_reported_a_bad_token_stops_the_run_and_nothing_is_recorded_as_posted(self):
+        with tempfile.TemporaryDirectory() as st:
+            out, calls = self.run_post(self.stories(), dhaka(20, 5), st, fb_error=social.FBError(400, "bad", 190))
+            self.assertEqual(out["posted"], [])
+            self.assertEqual(len(calls["fb"]), 1)                                       # the second reel would meet the same wrong token
+            self.assertTrue(any("token is expired" in p for p in out["problems"]))
+            self.assertEqual(reel.read_posted(st)["posted"], [])
+            self.assertEqual(reel.read_posted(st)["failed"], {"a": 1})
+
+    def test_instagram_failing_does_not_undo_or_repeat_the_facebook_post(self):
+        with tempfile.TemporaryDirectory() as st:
+            out, calls = self.run_post(self.stories(), dhaka(14, 5), st, ig_error=social.FBError(400, "no good", 100))
+            self.assertEqual([p["id"] for p in out["posted"]], ["a"])
+            self.assertEqual(len(calls["ig"]), 1)                                       # a refusal is not tried again
+            self.assertTrue(any("Instagram refused" in p for p in out["problems"]))
+            rec = reel.read_posted(st)["posted"][0]
+            self.assertEqual(rec["fb"], "vid-a")
+            self.assertIn("no good", rec["ig_error"])
+            out2, calls2 = self.run_post(self.stories(), dhaka(14, 30), st)
+            self.assertEqual(calls2["fb"], [])
+
+    def test_a_passing_instagram_trouble_is_tried_once_more(self):
+        with tempfile.TemporaryDirectory() as st:
+            out, calls = self.run_post(self.stories(), dhaka(14, 5), st, ig_error=social.FBError(0, "network problem"))
+            self.assertEqual(len(calls["ig"]), 2)
+
+    def test_a_failed_link_comment_is_kept_and_tried_again_at_the_next_run(self):
+        with tempfile.TemporaryDirectory() as st:
+            self.run_post(self.stories(), dhaka(14, 5), st, comment_error=True)
+            self.assertTrue(reel.read_posted(st)["posted"][0]["link_pending"])
+            _, calls = self.run_post(self.stories(), dhaka(14, 40), st)
+            self.assertEqual(len(calls["comment"]), 1)
+            self.assertFalse(reel.read_posted(st)["posted"][0]["link_pending"])
+
+    def test_nothing_is_made_when_posting_is_off_or_there_is_no_token(self):
+        with tempfile.TemporaryDirectory() as st:
+            out, calls = self.run_post(self.stories(), dhaka(20, 5), st, cfg_over={"reel_post": False})
+            self.assertEqual((out["made"], calls["fb"]), (0, []))
+            self.assertIn("switched off", out["note"])
+            out, calls = self.run_post(self.stories(), dhaka(20, 5), st, env={})
+            self.assertEqual((out["made"], out["mode"], calls["fb"]), (0, "dry run", []))
+
+    def test_an_asked_for_count_is_followed(self):
+        with tempfile.TemporaryDirectory() as st:
+            out, _ = self.run_post(self.stories(), dhaka(9, 0), st, count=1)             # no slot has come, but one was asked for
+            self.assertEqual([p["id"] for p in out["posted"]], ["a"])
+
+
+class MetaCallTests(unittest.TestCase):
+    """The calls to Facebook and Instagram, with the network replaced by a recorder."""
+
+    def run_calls(self, fn, replies):
+        seen = []
+
+        def fake(url, body, headers, token, timeout, method="POST"):
+            seen.append((url, body, dict(headers), method))
+            r = replies.pop(0)
+            if isinstance(r, Exception):
+                raise r
+            return r
+
+        with mock.patch.object(social, "_graph", fake):
+            res = fn()
+        return res, seen
+
+    def test_a_facebook_reel_is_started_uploaded_whole_and_finished_public(self):
+        replies = [{"video_id": "V1", "upload_url": "https://rupload.facebook.com/video-upload/v25.0/V1"}, {"success": True}, {"success": True},
+                   {"status": {"processing_phase": {"status": "in_progress"}, "publishing_phase": {"status": "not_started"}}},
+                   {"status": {"processing_phase": {"status": "complete"}, "publishing_phase": {"status": "complete"}}}]
+        res, seen = self.run_calls(lambda: social.post_reel("P1", "TOK", b"MP4DATA", "text #tag", sleep=lambda s: None), replies)
+        self.assertEqual(res, {"id": "V1", "post_id": "", "done": True})
+        self.assertEqual(seen[0][0], "https://graph.facebook.com/v25.0/P1/video_reels")
+        self.assertIn(b"upload_phase=start", seen[0][1])
+        self.assertEqual(seen[1][0], "https://rupload.facebook.com/video-upload/v25.0/V1")
+        self.assertEqual(seen[1][1], b"MP4DATA")
+        self.assertEqual((seen[1][2]["Authorization"], seen[1][2]["offset"], seen[1][2]["file_size"]), ("OAuth TOK", "0", "7"))
+        self.assertIn(b"upload_phase=finish", seen[2][1])
+        self.assertIn(b"video_state=PUBLISHED", seen[2][1])
+        self.assertIn(b"video_id=V1", seen[2][1])
+        self.assertEqual(seen[3][3], "GET")
+        self.assertIn("V1?fields=status", seen[3][0])
+
+    def test_a_facebook_reel_that_cannot_be_processed_raises_with_the_reason(self):
+        replies = [{"video_id": "V1", "upload_url": "u"}, {"success": True}, {"success": True},
+                   {"status": {"processing_phase": {"status": "error", "error": {"message": "Resolution too low"}}}}]
+        with self.assertRaises(social.FBError) as cm:
+            self.run_calls(lambda: social.post_reel("P1", "TOK", b"x", "t", sleep=lambda s: None), replies)
+        self.assertIn("Resolution too low", str(cm.exception))
+
+    def test_if_the_waiting_fails_the_reel_still_counts_as_posted(self):
+        replies = [{"video_id": "V1", "upload_url": "u"}, {"success": True}, {"success": True, "post_id": "PP"}, social.FBError(400, "no status")]
+        res, _ = self.run_calls(lambda: social.post_reel("P1", "TOK", b"x", "t", sleep=lambda s: None), replies)
+        self.assertEqual((res["id"], res["post_id"], res["done"]), ("V1", "PP", False))
+
+    def test_an_instagram_reel_is_uploaded_to_instagram_then_published_when_it_is_ready(self):
+        replies = [{"id": "C1", "uri": "https://rupload.facebook.com/ig-api-upload/v25.0/C1"}, {"success": True},
+                   {"status_code": "IN_PROGRESS"}, {"status_code": "FINISHED"}, {"id": "M1"}]
+        res, seen = self.run_calls(lambda: social.instagram_reel("IG1", "TOK", b"MP4DATA", "cap", sleep=lambda s: None), replies)
+        self.assertEqual(res, {"id": "M1"})
+        self.assertIn(b"media_type=REELS", seen[0][1])
+        self.assertIn(b"upload_type=resumable", seen[0][1])
+        self.assertIn(b"share_to_feed=true", seen[0][1])
+        self.assertEqual((seen[1][0], seen[1][1], seen[1][2]["file_size"]), ("https://rupload.facebook.com/ig-api-upload/v25.0/C1", b"MP4DATA", "7"))
+        self.assertIn("C1?fields=status_code", seen[2][0])
+        self.assertTrue(seen[4][0].endswith("/IG1/media_publish"))
+        self.assertIn(b"creation_id=C1", seen[4][1])
+
+    def test_if_instagram_refuses_the_direct_upload_the_video_address_from_facebook_is_used(self):
+        replies = [social.FBError(400, "resumable upload is not allowed", 100), {"id": "C2"}, {"status_code": "FINISHED"}, {"id": "M2"}]
+        res, seen = self.run_calls(lambda: social.instagram_reel("IG1", "TOK", b"x", "cap", sleep=lambda s: None, source=lambda: "https://video.example/v.mp4"), replies)
+        self.assertEqual(res, {"id": "M2"})
+        self.assertIn(b"video_url=https%3A%2F%2Fvideo.example%2Fv.mp4", seen[1][1])
+        self.assertNotIn(b"upload_type", seen[1][1])
+
+    def test_instagram_saying_error_while_preparing_the_reel_raises_with_its_words(self):
+        replies = [{"id": "C1", "uri": "u"}, {"success": True}, {"status_code": "ERROR", "status": "Error: video codec"}]
+        with self.assertRaises(social.FBError) as cm:
+            self.run_calls(lambda: social.instagram_reel("IG1", "TOK", b"x", "cap", sleep=lambda s: None), replies)
+        self.assertIn("video codec", str(cm.exception))
+
+
+@unittest.skipUnless(importlib.util.find_spec("PIL"), "needs pillow")
+class PhotoShapeTests(unittest.TestCase):
+    def png(self, w, h):
+        import io
+        from PIL import Image
+        b = io.BytesIO()
+        Image.new("RGB", (w, h), (90, 120, 150)).save(b, "PNG")
+        return b.getvalue()
+
+    def test_banners_page_captures_and_thumbnails_are_not_used_as_reel_photos(self):
+        self.assertFalse(reel.odd_shape(self.png(1200, 800), CFG))
+        self.assertFalse(reel.odd_shape(self.png(800, 1000), CFG))
+        self.assertTrue(reel.odd_shape(self.png(1600, 400), CFG))     # a banner
+        self.assertTrue(reel.odd_shape(self.png(500, 1500), CFG))     # a tall page capture
+        self.assertTrue(reel.odd_shape(self.png(300, 300), CFG))      # a thumbnail
+        self.assertFalse(reel.odd_shape(b"not a picture", CFG))       # unreadable pictures are dropped where they are hashed
+
+    def test_an_outlet_on_the_block_list_gives_no_reel_photo(self):
+        c = story("q", n=4)
+        seen = []
+        def get(url, ua, max_upscale=2.0):
+            seen.append(url)
+            return (self.png(1200, 800) + bytes([len(seen)]), "png")
+        with mock.patch.object(reel, "ahash", side_effect=lambda d: d[-1] * 0x0101010101010101 % (1 << 64)), mock.patch.object(reel.cutcard, "padded_sides", return_value=False):
+            got = reel.pick_photos(c, dict(CFG, reel_photo_block_outlets=["o0"]), get, NOW, {})
+        self.assertNotIn("https://a0.example/p.jpg", seen)
+        self.assertEqual(len(got), 3)
 
 
 @unittest.skipUnless(HAVE_VIDEO_TOOLS, "needs ffmpeg, Chrome and pillow")
