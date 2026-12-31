@@ -102,8 +102,9 @@ If Facebook refuses (for example the token expired), the run shows a yellow warn
 
 A second workflow, `reel-drafts`, makes **draft** reels for the biggest stories of the day. It never posts anything.
 
-- It picks stories that three or more outlets carry, that have at least two usable photos, and that have at least two whole summary sentences. It skips arrest, death and violence stories (`reel_skip_words`).
+- It picks stories that three or more outlets carry, that have at least two usable photos, and that have at least two whole summary sentences. It skips arrest, killing and violence stories (`reel_skip_words`).
 - The voice reads the headline, then as much detail as the outlets' own summaries give: feed summaries, then the summary line of a few outlets' story pages (robots.txt respected, same rule as the site). Only whole sentences are read, nothing is said twice, and "today", "yesterday" and "tomorrow" are never read. There is no closing line.
+- A reel is at most 35 seconds long, the end card included (`reel_max_seconds`). If the sentences are a little too long, the voice speaks up to 12% faster (`reel_max_speedup`); if that is not enough, the last sentences are dropped. The post text lists only the sentences the reel reads.
 - On screen: Bangla captions over the photos, the Beyond Bangla frame, and an end card with only the logo. No credit line, no "voice: AI" line.
 - Photos of the articles whose headline matches the story best come first.
 - Voice: Azure (if you add the secrets `AZURE_SPEECH_KEY` and `AZURE_SPEECH_REGION`), then Edge voice `bn-BD-NabanitaNeural`, then Google. The male Bangladeshi voice is `bn-BD-PradeepNeural`: set `reel_voice` in `config.json` to use it.

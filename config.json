@@ -74,6 +74,8 @@
   "reel_page_reads": 8,
   "reel_max_photos": 5,
   "reel_max_age_hours": 30,
+  "reel_max_seconds": 35,
+  "reel_max_speedup": 1.12,
   "reel_voice": "bn-BD-NabanitaNeural",
   "reel_providers": ["azure", "edge", "gtts"]
 }
