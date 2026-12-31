@@ -1,0 +1,67 @@
+name: ig-diag
+
+# One-off check of why Instagram refuses the reels. It makes Instagram containers and only watches their status.
+# It never publishes anything. Result: ig_diag.md on the reels-posted branch.
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/ig-diag.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: reels-post
+  cancel-in-progress: false
+
+jobs:
+  diag:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: write
+    steps:
+      - name: Get the code
+        uses: actions/checkout@v6
+
+      - name: Get the record of posted reels
+        uses: actions/checkout@v6
+        with:
+          ref: reels-posted
+          path: reel_state
+          persist-credentials: false
+
+      - name: Install ffmpeg
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg
+
+      - name: Prepare the test videos
+        env:
+          FB_PAGE_ID: ${{ secrets.FB_PAGE_ID }}
+          FB_PAGE_TOKEN: ${{ secrets.FB_PAGE_TOKEN }}
+        run: python scripts/ig_diag.py prepare
+        continue-on-error: true
+
+      - name: Put the test videos on the branch
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/save_drafts.sh "https://github.com/${GITHUB_REPOSITORY}.git" reel_state reels-posted
+
+      - name: Try the ways to give Instagram a video
+        env:
+          FB_PAGE_ID: ${{ secrets.FB_PAGE_ID }}
+          FB_PAGE_TOKEN: ${{ secrets.FB_PAGE_TOKEN }}
+        run: python scripts/ig_diag.py test
+        continue-on-error: true
+
+      - name: Save the result and remove the test videos
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          rm -rf reel_state/diag
+          bash scripts/save_drafts.sh "https://github.com/${GITHUB_REPOSITORY}.git" reel_state reels-posted
