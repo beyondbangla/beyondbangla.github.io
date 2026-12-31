@@ -21,6 +21,7 @@ import base64
 import html
 import io
 import json
+import math
 import os
 import re
 import unicodedata
@@ -363,6 +364,32 @@ def make_narration(wavs: list, out: Path) -> dict:
     return {"total": t, "starts": starts, "ends": ends}
 
 
+def fit_length(durs: list, budget: float, max_speed: float = 1.12) -> tuple:
+    """(how many sentences, speed) so that the voice track is at most `budget` seconds. The headline always stays. More
+    sentences are kept by speaking a little faster (never above `max_speed`); sentences are dropped from the end only when
+    that is not enough. The speed is 1.0 when the sentences fit as they are."""
+    def fixed(k: int) -> float:
+        return LEAD + TAIL + GAP * (k - 1)
+    keep = 1
+    for k in range(1, len(durs) + 1):
+        if budget - fixed(k) > 0 and sum(durs[:k]) / max_speed <= budget - fixed(k):
+            keep = k
+        else:
+            break
+    room = budget - fixed(keep)
+    speed = sum(durs[:keep]) / room if room > 0 else max_speed
+    return keep, min(max(1.0, math.ceil(speed * 1000) / 1000), max_speed)
+
+
+def wav_seconds(path: Path) -> float:
+    return len(read_wav(path)) / 2 / 24000
+
+
+def speed_up(src: Path, dst: Path, speed: float) -> None:
+    run(["ffmpeg", "-v", "error", "-y", "-i", str(src), "-filter:a", f"atempo={speed:.4f}", "-ac", "1", "-ar", "24000",
+         "-sample_fmt", "s16", str(dst)])
+
+
 QUOTES = (("‘", "’"), ("“", "”"))
 
 
@@ -597,7 +624,8 @@ def video_command(photos: list, total: float, overlay: Path, caps_list: Path, na
 
 def make_reel(c: dict, script: list, photos: list, cfg: dict, env: dict, names: dict, out_dir: Path, now: datetime,
               providers: dict = None, chrome: str = "") -> dict:
-    """Make one reel in out_dir as <id>.mp4. Returns {'file', 'seconds', 'voice'}."""
+    """Make one reel in out_dir as <id>.mp4. Returns {'file', 'seconds', 'voice', 'used', 'speed'}: `used` is how many
+    entries of `script` fit in the time (the caption of the post must list only those)."""
     brand = cfg.get("site_name", "Beyond Bangla")
     site = cfg["site_url"].replace("https://", "").rstrip("/")
     with tempfile.TemporaryDirectory() as tmp:
@@ -611,6 +639,17 @@ def make_reel(c: dict, script: list, photos: list, cfg: dict, env: dict, names: 
             wv = tmp / f"v{i}.wav"
             to_wav(mp3, wv)
             wavs.append(wv)
+        # a reel is at most `reel_max_seconds` long (the end card included): speak a little faster, then drop the last sentences
+        budget = float(cfg.get("reel_max_seconds", 35)) - END_SECONDS - 0.3
+        keep, speed = fit_length([wav_seconds(w) for w in wavs], budget, float(cfg.get("reel_max_speedup", 1.12)))
+        wavs, script = wavs[:keep], script[:keep]
+        if speed > 1.001:
+            fast = []
+            for i, w in enumerate(wavs):
+                f = tmp / f"f{i}.wav"
+                speed_up(w, f, speed)
+                fast.append(f)
+            wavs = fast
         narr = tmp / "narration.wav"
         tl = make_narration(wavs, narr)
         cues = caption_cues(script, tl["starts"], tl["ends"], tl["total"])
@@ -643,7 +682,7 @@ def make_reel(c: dict, script: list, photos: list, cfg: dict, env: dict, names: 
         out_dir.mkdir(parents=True, exist_ok=True)
         out = out_dir / f"{c['id']}.mp4"
         run(video_command(jpgs, tl["total"], overlay, caps, narr, endcard, out), timeout=1500)
-    return {"file": out.name, "seconds": round(probe_seconds(out), 1), "voice": voice}
+    return {"file": out.name, "seconds": round(probe_seconds(out), 1), "voice": voice, "used": keep, "speed": speed}
 
 
 # ---------------------------------------------------------------- the draft run
@@ -693,6 +732,7 @@ def pick_and_make(clusters: list, cfg: dict, env: dict, now: datetime, lexicon, 
             tail = getattr(exc, "stderr", b"") or b""
             report["skipped"].append({**short, "why": f"video failed: {type(exc).__name__}: {str(exc)[:160]} {tail.decode(errors='replace')[-300:]}"})
             continue
+        script = script[:res.pop("used", len(script))]   # only what the reel reads goes into the post text
         cap = reel_caption(c, script, lexicon, cfg)
         (out_dir / f"{c['id']}.txt").write_text(cap, encoding="utf-8")
         report["made"].append({**short, **res, "photos": [{"url": u, "outlet": names.get(o, o)} for _, u, o in photos],
@@ -708,7 +748,7 @@ def write_report(out: Path, rep: dict) -> None:
     if rep.get("pages"):
         lines += [f"story pages read this run: {rep['pages']['read']} · with a summary line: {rep['pages']['with_summary']}", ""]
     for m in rep["made"]:
-        lines += ["", f"## {m['title']}", f"- file: {m['file']} · {m['seconds']} s · voice: {m['voice']} · outlets: {m['outlets']}",
+        lines += ["", f"## {m['title']}", f"- file: {m['file']} · {m['seconds']} s · voice: {m['voice']}" + (f" ×{m['speed']}" if m.get("speed", 1) > 1 else "") + f" · outlets: {m['outlets']}",
                   "- the voice reads:"] + [f"  - {s}" for s in m["narration"]]
         lines += ["- photos:"] + [f"  - {p['outlet']}: {p['url']}" for p in m["photos"]] + ["- caption:", "", "```", m["caption"], "```"]
     lines += ["", "# Skipped"] + [f"- {s['title'][:60]} → {s['why']}" for s in rep["skipped"]]
