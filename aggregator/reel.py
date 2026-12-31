@@ -1,9 +1,10 @@
 """Draft news reels: the story's photos as a slideshow, a Bangla voice reading the headline and the publishers' summary,
 captions on the picture, the Beyond Bangla frame and an end card with the logo.
 
-   python -m aggregator.reel draft --data data --out reel_out
+   python -m aggregator.reel draft --data data --out reel_out        (drafts only: never posts)
+   python -m aggregator.reel post --data data --state reel_state     (makes the reels that are due and posts them)
 
-This makes DRAFTS only. Nothing here posts to Facebook or Instagram, and nothing touches the website.
+`draft` never posts and never touches the website. `post` posts to the Facebook Page and Instagram, at the slots in config.json.
 Needs ffmpeg, Chrome and pillow. For the voice it needs one of: an Azure Speech key (AZURE_SPEECH_KEY and
 AZURE_SPEECH_REGION in the environment), or the `edge-tts` package, or the `gTTS` package. If something is missing,
 the report says so and nothing breaks.
@@ -139,7 +140,8 @@ def timeless(sentence: str) -> str:
 
 # A sentence from a second outlet that starts with one of these leans on the sentence before it, so it is not used.
 LEANING = {"তিনি", "তাঁর", "তার", "তাদের", "তাঁদের", "তাঁরা", "তারা", "এ", "এই", "এতে", "এর", "এসব", "এসময়", "ওই", "সেখানে", "সে",
-           "পরে", "এরপর", "তবে", "এছাড়া", "এছাড়াও", "একই", "এদিকে", "ওদিকে", "আর", "এমনকি", "অন্যদিকে"}
+           "পরে", "এরপর", "তবে", "এছাড়া", "এছাড়াও", "একই", "এদিকে", "ওদিকে", "আর", "এমনকি", "অন্যদিকে",
+           "তাকে", "তাঁকে", "তাদেরকে", "যার", "যাঁর", "যাদের", "এটি", "এটা", "সেটি", "সেটা", "তখন", "ফলে", "কিন্তু", "অথচ", "যদিও"}
 
 
 def same_thing(a: set, b: set, at: float = 0.6) -> bool:
@@ -183,17 +185,30 @@ def read_descriptions(c: dict, cfg: dict, meta: dict, now, ua: str, fetch=None, 
     return got
 
 
-def summary_sentences(c: dict, cfg: dict, meta: dict = None, now=None, ua: str = "", fetch=None, direct_ids=frozenset()) -> tuple:
+def summary_sentences(c: dict, cfg: dict, meta: dict = None, now=None, ua: str = "", fetch=None, direct_ids=frozenset(),
+                      descs: list = None) -> tuple:
     """(sentences, why): as much detail as the publishers' summaries give, in whole sentences, with nothing said twice.
     The first summary is taken in order; sentences of the other outlets are added when they add a new fact and do not lean
-    on a sentence we do not have. `why` is "skip-word in the summary" when sentences were left out for that reason."""
+    on a sentence we do not have. `why` is "skip-word in the summary" when sentences were left out for that reason.
+    A story of a category in `reel_one_source_cats` (politics) takes its sentences from ONE outlet's summary only: what one
+    outlet says is not mixed with what another says. `descs` are the summaries to use (read from the story when not given)."""
     meta = {} if meta is None else meta
+    if descs is None:
+        descs = read_descriptions(c, cfg, meta, now, ua, fetch, direct_ids)
+        if c.get("cat") in cfg.get("reel_one_source_cats", ["politics"]) and len(descs) > 1:
+            need, best = int(cfg.get("reel_min_summary", 2)), ([], "")
+            for d in descs:
+                got = summary_sentences(c, cfg, meta, now, ua, fetch, direct_ids, descs=[d])
+                if len(got[0]) >= need:
+                    return got
+                best = max(best, got, key=lambda g: len(g[0]))
+            return best
     limit, most = int(cfg.get("reel_summary_chars", 600)), int(cfg.get("reel_max_sentences", 8))
     skip = [w.lower() for w in cfg.get("reel_skip_words", DEFAULT_REEL_SKIP)]
     head = title_words(c["title"])
     seen = []
     out, used, why = [], 0, ""
-    for n, desc in enumerate(read_descriptions(c, cfg, meta, now, ua, fetch, direct_ids)):
+    for n, desc in enumerate(descs):
         gap = n > 0   # a new summary starts without context, and so does the text after a sentence we left out
         for sent in SPLIT.split(desc):
             sent = timeless(sent.strip())
@@ -465,16 +480,31 @@ def ranked_photos(c: dict, meta: dict) -> list:
     return out
 
 
+def odd_shape(data: bytes, cfg: dict) -> bool:
+    """True for a picture that is not shaped like a news photo: a banner, a tall page capture, a thumbnail. Screenshots of
+    web pages and posters are mostly like this. The limits are `reel_photo_ratio` (width / height) and `reel_photo_min_side`."""
+    from PIL import Image
+    try:
+        with Image.open(io.BytesIO(data)) as im:
+            w, h = im.size
+    except Exception:
+        return False   # a picture that cannot be read is dropped later, where it is hashed
+    lo, hi = cfg.get("reel_photo_ratio", [0.5, 2.4])
+    return min(w, h) < int(cfg.get("reel_photo_min_side", 360)) or not lo <= w / h <= hi
+
+
 def pick_photos(c: dict, cfg: dict, get_image, now: datetime, meta: dict) -> list:
     """Up to `reel_max_photos` sharp, different photos of the story: [(bytes, url, outlet)]. Photos from articles that
     hardly match the headline (below `reel_photo_match`) are used only when too few good ones are found."""
     ua = cfg["user_agent"]
     want, found, hashes = int(cfg.get("reel_max_photos", 5)), [], []
     least, match_floor = int(cfg.get("reel_min_photos", 2)), float(cfg.get("reel_photo_match", 0.3))
-    tries = 0
+    tries, blocked = 0, set(cfg.get("reel_photo_block_outlets", []))
     for url, outlet, match in ranked_photos(c, meta):
         if len(found) >= want or tries >= int(cfg.get("reel_photo_tries", 14)):
             break
+        if outlet in blocked:
+            continue   # an outlet whose pictures the owner does not want in reels
         if match < match_floor and len(found) >= least:
             break
         tries += 1
@@ -482,7 +512,7 @@ def pick_photos(c: dict, cfg: dict, get_image, now: datetime, meta: dict) -> lis
             got = get_image(url, ua, max_upscale=float(cfg.get("reel_max_upscale", 2.0)))
         except Exception:
             got = None
-        if not got or cutcard.padded_sides(got[0]):
+        if not got or cutcard.padded_sides(got[0]) or odd_shape(got[0], cfg):
             continue
         try:
             h = ahash(got[0])
@@ -595,7 +625,7 @@ def video_command(photos: list, total: float, overlay: Path, caps_list: Path, na
             "-f", "concat", "-safe", "0", "-i", str(caps_list),
             "-i", str(narration),
             "-loop", "1", "-framerate", str(FPS), "-t", str(END_SECONDS), "-i", str(endcard),
-            "-f", "lavfi", "-t", str(END_SECONDS), "-i", "anullsrc=r=44100:cl=stereo"]
+            "-f", "lavfi", "-t", str(END_SECONDS), "-i", "anullsrc=r=48000:cl=stereo"]
     f = [slide_filter(i, frames) for i in range(k)]
     last = "s0"
     for i in range(1, k):
@@ -613,13 +643,13 @@ def video_command(photos: list, total: float, overlay: Path, caps_list: Path, na
         # an overlay lasts as long as its longest input: the picture part is cut to the voice, whatever the inputs do
         f"[v3]trim=duration={total:.3f},setpts=PTS-STARTPTS,format=yuv420p,setsar=1[main]",
         f"[{ec}:v]fps={FPS},format=yuv420p,setsar=1,fade=t=in:st=0:d=0.6[end]",
-        f"[{na}:a]loudnorm=I=-16:TP=-1.5:LRA=11,aresample=44100,aformat=channel_layouts=stereo,atrim=0:{total:.3f}[ma]",
+        f"[{na}:a]loudnorm=I=-16:TP=-1.5:LRA=11,aresample=48000,aformat=channel_layouts=stereo,atrim=0:{total:.3f}[ma]",
         f"[{sl}:a]aformat=channel_layouts=stereo[sa2]",
         "[main][ma][end][sa2]concat=n=2:v=1:a=1[v][a]",
     ]
     cmd += ["-filter_complex", ";".join(f), "-map", "[v]", "-map", "[a]", "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
-            "-maxrate", "3500k", "-bufsize", "7000k", "-pix_fmt", "yuv420p", "-profile:v", "high", "-movflags", "+faststart",
-            "-c:a", "aac", "-b:a", "96k", "-t", f"{total + END_SECONDS:.3f}", str(out)]
+            "-maxrate", "3500k", "-bufsize", "7000k", "-pix_fmt", "yuv420p", "-profile:v", "high", "-g", "90", "-movflags", "+faststart",
+            "-c:a", "aac", "-b:a", "128k", "-ar", "48000", "-t", f"{total + END_SECONDS:.3f}", str(out)]
     return cmd
 
 
@@ -800,13 +830,221 @@ def draft(args) -> int:
     return 0
 
 
+# ---------------------------------------------------------------- posting the reels
+
+STATE_FILE = "reels.json"
+KEEP_DAYS = 30
+
+
+def read_posted(state_dir: Path) -> dict:
+    """What was posted before: {'posted': [{id, t, title, urls, fb, ig, ...}], 'failed': {story id: tries}, 'ig_id': ''}."""
+    try:
+        obj = json.loads((Path(state_dir) / STATE_FILE).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        obj = {}
+    obj.setdefault("posted", [])
+    obj.setdefault("failed", {})
+    return obj
+
+
+def write_posted(state_dir: Path, state: dict, now: datetime) -> None:
+    cutoff = now - timedelta(days=KEEP_DAYS)
+    state["posted"] = [p for p in state["posted"] if datetime.fromisoformat(p["t"]) >= cutoff]
+    Path(state_dir).mkdir(parents=True, exist_ok=True)
+    (Path(state_dir) / STATE_FILE).write_text(json.dumps(state, ensure_ascii=False, indent=1), encoding="utf-8")
+
+
+def local_tz(cfg: dict):
+    return timezone(timedelta(hours=cfg.get("utc_offset_hours", 6)))
+
+
+def slots_due(now: datetime, cfg: dict) -> int:
+    """How many of today's reel slots (`reel_slots`, local time) have come, counting one that is less than
+    `reel_slot_lead_minutes` away: a run a little before the hour makes the reel for that hour."""
+    local = now.astimezone(local_tz(cfg))
+    lead_by = timedelta(minutes=float(cfg.get("reel_slot_lead_minutes", 20)))
+    due = 0
+    for slot in cfg.get("reel_slots", ["14:00", "19:00", "23:00"]):
+        h, m = (int(x) for x in slot.split(":"))
+        if local.replace(hour=h, minute=m, second=0, microsecond=0) <= local + lead_by:
+            due += 1
+    return due
+
+
+def posted_today(state: dict, now: datetime, cfg: dict) -> int:
+    tz = local_tz(cfg)
+    today = now.astimezone(tz).date()
+    return sum(1 for p in state["posted"] if datetime.fromisoformat(p["t"]).astimezone(tz).date() == today)
+
+
+def reels_wanted(state: dict, now: datetime, cfg: dict, count=None) -> int:
+    """The number of reels to make now: `count` when the owner asked for a number, else the slots that have come and have
+    no reel yet today (so a missed slot is made up for at the next run, and a slot is never filled twice)."""
+    if count is not None:
+        return max(0, int(count))
+    return max(0, slots_due(now, cfg) - posted_today(state, now, cfg))
+
+
+def fresh_stories(clusters: list, state: dict) -> list:
+    """The stories that were not posted as a reel yet (by id, or by sharing an article with one that was) and did not fail twice."""
+    done_ids = {p["id"] for p in state["posted"]}
+    done_urls = {u for p in state["posted"] for u in p.get("urls", [])}
+    return [c for c in clusters if c["id"] not in done_ids and int(state["failed"].get(c["id"], 0)) < 2
+            and not done_urls & {a["url"] for a in c["articles"]}]
+
+
+def post_reels(clusters: list, cfg: dict, env: dict, now: datetime, lexicon, names: dict, work_dir: Path, state_dir: Path,
+               count=None, meta: dict = None, fetch=None, direct_ids=frozenset(), get_image=None, providers: dict = None,
+               chrome: str = "", reel_poster=None, ig_poster=None, commenter=None, sleep=time.sleep) -> dict:
+    """Make the reels that are due and post each to the Facebook Page and to Instagram. Returns a report dict.
+    The record of a reel is saved as soon as Facebook has it, so a failure later in the run cannot make it post twice."""
+    reel_poster = reel_poster or social.post_reel
+    commenter = commenter or social.post_comment
+    if ig_poster is None and cfg.get("instagram", True):
+        ig_poster = social.post_instagram_reel
+    version = cfg.get("fb_graph_version", "v25.0")
+    page_id, token = env.get("FB_PAGE_ID", "").strip(), env.get("FB_PAGE_TOKEN", "").strip()
+    state = read_posted(state_dir)
+    out = {"wanted": 0, "made": 0, "posted": [], "problems": [], "note": "", "skipped": [], "mode": "live" if page_id and token else "dry run"}
+    if not cfg.get("reel_post", True):
+        out["note"] = "reel posting is switched off (reel_post is false in config.json)"
+        return out
+    if out["mode"] == "live":   # a link comment that failed earlier gets another try, for up to a day
+        for p in state["posted"]:
+            if p.get("link_pending") and now - datetime.fromisoformat(p["t"]) < timedelta(hours=24):
+                for target in [t for t in (p.get("fb_post"), p.get("fb")) if t]:
+                    try:
+                        commenter(target, token, p["link"], version)
+                        p["link_pending"] = False
+                        write_posted(state_dir, state, now)
+                        break
+                    except social.FBError:
+                        continue
+    n = out["wanted"] = reels_wanted(state, now, cfg, count)
+    if n <= 0:
+        out["note"] = f"no reel is due (slots come {cfg.get('reel_slots', ['14:00', '19:00', '23:00'])}; {posted_today(state, now, cfg)} posted today)"
+        return out
+    if out["mode"] == "dry run":
+        out["note"] = "FB_PAGE_ID or FB_PAGE_TOKEN is not set, so nothing was made or posted"
+        return out
+    by_id = {c["id"]: c for c in clusters}
+    rep = pick_and_make(fresh_stories(clusters, state), dict(cfg, reel_draft_max=n), env, now, lexicon, names, work_dir, get_image,
+                        providers, meta, chrome, fetch, direct_ids)
+    out["skipped"], out["problems"] = rep["skipped"], list(rep["problems"])
+    out["made"] = len(rep["made"])
+    for m in rep["made"]:
+        c = by_id[m["id"]]
+        video = (Path(work_dir) / m["file"]).read_bytes()
+        try:
+            res = reel_poster(page_id, token, video, m["caption"], version)
+        except social.FBError as exc:
+            state["failed"][m["id"]] = int(state["failed"].get(m["id"], 0)) + 1
+            out["problems"].append(f"Facebook refused the reel {m['id']}: {exc}{social._hint(exc)}")
+            write_posted(state_dir, state, now)
+            if exc.code in (10, 190, 200, 283):
+                break   # the token is the trouble: the next reel would meet it too
+            continue
+        story_url = f"{cfg['site_url'].rstrip('/')}/story/{c['id']}.html"
+        rec = {"id": m["id"], "t": now.isoformat(), "title": m["title"], "urls": [a["url"] for a in c["articles"]],
+               "seconds": m["seconds"], "fb": res["id"], "fb_post": res.get("post_id", ""), "fb_done": bool(res.get("done")),
+               "link": social.comment_text(c, story_url), "link_pending": False}
+        state["posted"].append(rec)
+        write_posted(state_dir, state, now)
+        out["posted"].append({"id": m["id"], "title": m["title"], "fb": res["id"], "seconds": m["seconds"]})
+        for target in [t for t in (res.get("post_id"), res["id"]) if t]:
+            try:
+                commenter(target, token, rec["link"], version)
+                break
+            except social.FBError as exc:
+                rec["link_pending"] = True
+                out["problems"].append(f"the link comment on {m['id']} failed: {exc}{social._hint(exc)}")
+        else:
+            rec["link_pending"] = True
+        if ig_poster:
+            text = social.ig_caption(m["caption"], cfg)
+            for attempt in (1, 2):
+                try:
+                    r = ig_poster(page_id, token, video, text, version, state.get("ig_id", ""), res["id"])
+                    rec["ig"], state["ig_id"] = r["media"], r["ig_id"]
+                    break
+                except social.FBError as exc:
+                    rec["ig_error"] = f"{exc}{social._ig_hint(exc)}"
+                    if attempt == 1 and social._transient(exc):
+                        sleep(20)
+                        continue
+                    out["problems"].append(f"Instagram refused the reel {m['id']}: {rec['ig_error']}")
+                    break
+        write_posted(state_dir, state, now)
+    return out
+
+
+def write_post_report(path: Path, out: dict) -> str:
+    lines = [f"# Reels: {out['mode']}", "", f"wanted: {out['wanted']} · made: {out['made']} · posted: {len(out['posted'])}"]
+    if out["note"]:
+        lines += ["", out["note"]]
+    for p in out["problems"]:
+        lines.append(f"PROBLEM: {p}")
+    for p in out["posted"]:
+        lines.append(f"- posted {p['id']}: {p['title']} ({p['seconds']} s, Facebook id {p['fb']})")
+    lines += ["", "# Skipped"] + [f"- {s['title'][:60]} -> {s['why']}" for s in out["skipped"]]
+    text = "\n".join(lines)
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
+    Path(path).write_text(text, encoding="utf-8")
+    return text
+
+
+def post(args) -> int:
+    cfg = json.loads((ROOT / "config.json").read_text(encoding="utf-8"))
+    now = datetime.now(timezone.utc)
+    state_dir, work = Path(args.state), Path(args.out)
+    work.mkdir(parents=True, exist_ok=True)
+    problems = [f"missing tool: {t}" for t in ("ffmpeg", "ffprobe") if not shutil.which(t)]
+    if not social.find_chrome():
+        problems.append("missing tool: Chrome")
+    try:
+        import PIL  # noqa: F401
+    except ImportError:
+        problems.append("missing library: pillow")
+    out = {"wanted": 0, "made": 0, "posted": [], "problems": problems, "note": "", "skipped": [], "mode": "not run"}
+    if not problems:
+        clusters = [c for c in cutcard.load_clusters(Path(args.data), days=2) if c.get("lang") == "bn"]
+        lexicon = topics.Lexicon.load(ROOT / "lexicon.json")
+        lexicon.tag(clusters)
+        meta = {}
+        try:
+            meta = json.loads((Path(args.data) / "state.json").read_text(encoding="utf-8")).get("meta", {})
+        except (OSError, ValueError):
+            pass
+        try:
+            feeds = json.loads((ROOT / "feeds.json").read_text(encoding="utf-8"))["feeds"]
+        except (OSError, ValueError, KeyError):
+            feeds = []
+        direct_ids = {f["id"] for f in feeds if f.get("enabled", True) and not f.get("gnews")}
+        out = post_reels(clusters, cfg, os.environ, now, lexicon, cutcard.outlet_names(), work, state_dir, count=args.count, meta=meta,
+                         fetch=lead.fetch_meta if direct_ids else None, direct_ids=direct_ids)
+    text = write_post_report(state_dir / "last_run.md", out)
+    print(text)
+    if os.environ.get("GITHUB_STEP_SUMMARY"):
+        with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as fh:
+            fh.write("\n" + text + "\n")
+    for p in out["problems"]:
+        print(f"::warning::{p}")
+    return 0
+
+
 def main(argv=None) -> int:
-    ap = argparse.ArgumentParser(description="Draft news reels (never posts).")
+    ap = argparse.ArgumentParser(description="Draft news reels (the draft command never posts) and post the reels that are due.")
     sub = ap.add_subparsers(dest="cmd", required=True)
     d = sub.add_parser("draft")
     d.add_argument("--data", default=str(ROOT / "data"))
     d.add_argument("--out", default=str(ROOT / "reel_out"))
     d.set_defaults(fn=draft)
+    pp = sub.add_parser("post", help="make the reels that are due and post them to the Facebook Page and Instagram")
+    pp.add_argument("--data", default=str(ROOT / "data"))
+    pp.add_argument("--state", default=str(ROOT / "reel_state"))
+    pp.add_argument("--out", default=str(ROOT / "reel_out"))
+    pp.add_argument("--count", type=int, default=None, help="how many reels to post now (default: those that are due)")
+    pp.set_defaults(fn=post)
     args = ap.parse_args(argv)
     return args.fn(args)
 

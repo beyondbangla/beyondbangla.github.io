@@ -718,6 +718,98 @@ def post_instagram(page_id: str, token: str, photo_id: str, text: str, version: 
     return {"ig_id": ig_id, "media": str(res.get("id", ""))}
 
 
+def _upload_headers(token: str, size: int) -> dict:
+    """The headers of an upload to rupload.facebook.com: the whole file in one piece."""
+    return {"Authorization": f"OAuth {token}", "offset": "0", "file_size": str(size), "Content-Type": "application/octet-stream"}
+
+
+def post_reel(page_id: str, token: str, video: bytes, text: str, version: str = "v25.0", timeout: int = 300,
+              tries: int = 24, pause: float = 5.0, sleep=time.sleep) -> dict:
+    """Publish one video as a Reel on a Facebook Page: start a session, upload the file, finish (public), then wait
+    until Facebook has processed it. Returns {'id': video id, 'post_id': post id or '', 'done': True when Facebook says it is published}."""
+    form = {"Content-Type": "application/x-www-form-urlencoded"}
+    url = f"https://graph.facebook.com/{version}/{page_id}/video_reels"
+    started = _graph(url, urllib.parse.urlencode({"upload_phase": "start", "access_token": token}).encode("utf-8"), form, token, 60)
+    vid = str(started.get("video_id") or "")
+    if not vid:
+        raise FBError(0, "Facebook gave no video id for the reel")
+    up = str(started.get("upload_url") or f"https://rupload.facebook.com/video-upload/{version}/{vid}")
+    _graph(up, video, _upload_headers(token, len(video)), token, timeout)
+    fin = _graph(url, urllib.parse.urlencode({"upload_phase": "finish", "video_id": vid, "video_state": "PUBLISHED",
+                                              "description": text, "access_token": token}).encode("utf-8"), form, token, 120)
+    done = False
+    for _ in range(tries):
+        try:
+            st = _get(vid, {"fields": "status"}, token, version, 60).get("status") or {}
+        except FBError:
+            break   # the post is made; only the waiting failed
+        for phase in ("uploading_phase", "processing_phase", "publishing_phase"):
+            ph = st.get(phase) or {}
+            if str(ph.get("status", "")).lower() in ("error", "failed"):
+                raise FBError(0, f"Facebook could not take the reel ({phase}: {(ph.get('error') or {}).get('message', 'error')})")
+        if str((st.get("publishing_phase") or {}).get("status", "")).lower() == "complete":
+            done = True
+            break
+        sleep(pause)
+    return {"id": vid, "post_id": str(fin.get("post_id") or ""), "done": done}
+
+
+def video_source(video_id: str, token: str, version: str = "v25.0", timeout: int = 60) -> str:
+    """The public address of a video already on Facebook, or ''."""
+    return str(_get(video_id, {"fields": "source"}, token, version, timeout).get("source") or "")
+
+
+def instagram_reel(ig_id: str, token: str, video: bytes, text: str, version: str = "v25.0", timeout: int = 300,
+                   tries: int = 40, pause: float = 5.0, sleep=time.sleep, source=None) -> dict:
+    """Publish one video as an Instagram Reel (also shown on the profile grid): upload the file to Instagram, wait until it
+    is processed, publish. `source` (a function giving the video's public address) is the second way, tried when the
+    direct upload is refused."""
+    form = {"Content-Type": "application/x-www-form-urlencoded"}
+    base = f"https://graph.facebook.com/{version}/{ig_id}/media"
+    params = {"media_type": "REELS", "caption": text, "share_to_feed": "true", "access_token": token}
+    container = ""
+    try:
+        made = _graph(base, urllib.parse.urlencode({**params, "upload_type": "resumable"}).encode("utf-8"), form, token, 60)
+        container = str(made.get("id") or "")
+        if not container:
+            raise FBError(0, "Instagram gave no media id")
+        up = str(made.get("uri") or f"https://rupload.facebook.com/ig-api-upload/{version}/{container}")
+        _graph(up, video, _upload_headers(token, len(video)), token, timeout)
+    except FBError as exc:
+        if source is None or exc.status >= 500:   # Instagram's own trouble: the second way would meet the same
+            raise
+        url = source()
+        if not url:
+            raise
+        made = _graph(base, urllib.parse.urlencode({**params, "video_url": url}).encode("utf-8"), form, token, 60)
+        container = str(made.get("id") or "")
+        if not container:
+            raise FBError(0, "Instagram gave no media id") from None
+    for _ in range(tries):
+        res = _get(container, {"fields": "status_code,status"}, token, version, 60)
+        code = res.get("status_code", "")
+        if code == "FINISHED":
+            break
+        if code in ("ERROR", "EXPIRED"):
+            raise FBError(0, f"Instagram could not take the reel ({code}: {res.get('status', '')})")
+        sleep(pause)
+    else:
+        raise FBError(0, "Instagram was still preparing the reel")
+    return _graph(f"https://graph.facebook.com/{version}/{ig_id}/media_publish",
+                  urllib.parse.urlencode({"creation_id": container, "access_token": token}).encode("utf-8"), form, token, timeout)
+
+
+def post_instagram_reel(page_id: str, token: str, video: bytes, text: str, version: str = "v25.0", ig_id: str = "",
+                        fb_video_id: str = "") -> dict:
+    """Post the reel to the Instagram account linked to the Page. Returns {'ig_id': account id, 'media': the new post id}."""
+    ig_id = ig_id or instagram_id(page_id, token, version)
+    if not ig_id:
+        raise FBError(0, "no Instagram account is linked to this Page")
+    src = (lambda: video_source(fb_video_id, token, version)) if fb_video_id else None
+    res = instagram_reel(ig_id, token, video, text, version, source=src)
+    return {"ig_id": ig_id, "media": str(res.get("id", ""))}
+
+
 def ig_caption(text: str, cfg: dict) -> str:
     """The Facebook caption for Instagram: links in comments are not clickable there, so the pointer names the site instead."""
     site = str(cfg.get("site_url", "")).replace("https://", "").replace("http://", "").rstrip("/")
