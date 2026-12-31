@@ -23,6 +23,7 @@ import io
 import json
 import os
 import re
+import unicodedata
 import shutil
 import subprocess
 import sys
@@ -94,7 +95,7 @@ DUA = re.compile(r"\(?\s*ইন্না\s*লিল্লা[\u0980-\u09FF]*\s*
 
 def without_dua(sentence: str) -> str:
     """The sentence without the death prayer; "" when nothing but the prayer was there."""
-    t = DUA.sub(" ", sentence)
+    t = DUA.sub(" ", unicodedata.normalize("NFC", sentence))   # "য়" is one sign in some feeds and two in others
     t = re.sub(r"\s+([,।?!])", r"\1", " ".join(t.split())).strip(" ,;:")
     t = t.lstrip("।?!. ")
     body = t.rstrip(TERMINAL + " ")
