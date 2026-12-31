@@ -608,9 +608,10 @@ def video_command(photos: list, total: float, overlay: Path, caps_list: Path, na
         f"[sa]scale=270:480:force_original_aspect_ratio=increase,crop=270:480,boxblur=6:2,scale={W}:{H}:flags=bicubic,eq=brightness=-0.2[bg]",
         f"[bg][sb]overlay={WIN_X}:{WIN_Y}:shortest=1[v1]",
         f"[v1][{o}:v]overlay=0:0[v2]",
-        f"[{cp}:v]fps={FPS},format=rgba[capv]",
+        f"[{cp}:v]fps={FPS},trim=duration={total:.3f},setpts=PTS-STARTPTS,format=rgba[capv]",
         f"[v2][capv]overlay={WIN_X}:{CAP_Y}[v3]",
-        "[v3]format=yuv420p,setsar=1[main]",
+        # an overlay lasts as long as its longest input: the picture part is cut to the voice, whatever the inputs do
+        f"[v3]trim=duration={total:.3f},setpts=PTS-STARTPTS,format=yuv420p,setsar=1[main]",
         f"[{ec}:v]fps={FPS},format=yuv420p,setsar=1,fade=t=in:st=0:d=0.6[end]",
         f"[{na}:a]loudnorm=I=-16:TP=-1.5:LRA=11,aresample=44100,aformat=channel_layouts=stereo,atrim=0:{total:.3f}[ma]",
         f"[{sl}:a]aformat=channel_layouts=stereo[sa2]",
@@ -618,7 +619,7 @@ def video_command(photos: list, total: float, overlay: Path, caps_list: Path, na
     ]
     cmd += ["-filter_complex", ";".join(f), "-map", "[v]", "-map", "[a]", "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
             "-maxrate", "3500k", "-bufsize", "7000k", "-pix_fmt", "yuv420p", "-profile:v", "high", "-movflags", "+faststart",
-            "-c:a", "aac", "-b:a", "96k", str(out)]
+            "-c:a", "aac", "-b:a", "96k", "-t", f"{total + END_SECONDS:.3f}", str(out)]
     return cmd
 
 
@@ -682,7 +683,8 @@ def make_reel(c: dict, script: list, photos: list, cfg: dict, env: dict, names: 
         out_dir.mkdir(parents=True, exist_ok=True)
         out = out_dir / f"{c['id']}.mp4"
         run(video_command(jpgs, tl["total"], overlay, caps, narr, endcard, out), timeout=1500)
-    return {"file": out.name, "seconds": round(probe_seconds(out), 1), "voice": voice, "used": keep, "speed": speed}
+    return {"file": out.name, "seconds": round(probe_seconds(out), 1), "voice": voice, "used": keep, "speed": speed,
+            "voice_seconds": round(tl["total"], 1)}
 
 
 # ---------------------------------------------------------------- the draft run
@@ -733,6 +735,9 @@ def pick_and_make(clusters: list, cfg: dict, env: dict, now: datetime, lexicon, 
             report["skipped"].append({**short, "why": f"video failed: {type(exc).__name__}: {str(exc)[:160]} {tail.decode(errors='replace')[-300:]}"})
             continue
         script = script[:res.pop("used", len(script))]   # only what the reel reads goes into the post text
+        limit = float(cfg.get("reel_max_seconds", 35))
+        if res.get("seconds", 0) > limit + 0.5:
+            report["problems"].append(f"{c['id']}: the reel is {res['seconds']} s, over the {limit:g} s limit (voice track {res.get('voice_seconds')} s)")
         cap = reel_caption(c, script, lexicon, cfg)
         (out_dir / f"{c['id']}.txt").write_text(cap, encoding="utf-8")
         report["made"].append({**short, **res, "photos": [{"url": u, "outlet": names.get(o, o)} for _, u, o in photos],
@@ -748,7 +753,7 @@ def write_report(out: Path, rep: dict) -> None:
     if rep.get("pages"):
         lines += [f"story pages read this run: {rep['pages']['read']} · with a summary line: {rep['pages']['with_summary']}", ""]
     for m in rep["made"]:
-        lines += ["", f"## {m['title']}", f"- file: {m['file']} · {m['seconds']} s · voice: {m['voice']}" + (f" ×{m['speed']}" if m.get("speed", 1) > 1 else "") + f" · outlets: {m['outlets']}",
+        lines += ["", f"## {m['title']}", f"- file: {m['file']} · {m['seconds']} s (voice track {m.get('voice_seconds', '?')} s) · voice: {m['voice']}" + (f" ×{m['speed']}" if m.get("speed", 1) > 1 else "") + f" · outlets: {m['outlets']}",
                   "- the voice reads:"] + [f"  - {s}" for s in m["narration"]]
         lines += ["- photos:"] + [f"  - {p['outlet']}: {p['url']}" for p in m["photos"]] + ["- caption:", "", "```", m["caption"], "```"]
     lines += ["", "# Skipped"] + [f"- {s['title'][:60]} → {s['why']}" for s in rep["skipped"]]
