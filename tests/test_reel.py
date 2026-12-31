@@ -280,6 +280,7 @@ class DetailTests(unittest.TestCase):
         self.assertEqual(reel.fit_length([6.0, 12.0, 14.0, 10.0, 9.0], 32.0)[0], 3)             # too long even faster: the last ones go
         self.assertEqual(reel.fit_length([40.0, 5.0], 32.0), (1, 1.12))                         # the headline alone stays, as fast as allowed
 
+    @unittest.skipUnless(HAVE_VIDEO_TOOLS, "needs ffmpeg, Chrome and pillow")
     def test_a_reel_is_never_longer_than_the_limit_and_its_text_lists_only_what_it_reads(self):
         import io
         from PIL import Image
