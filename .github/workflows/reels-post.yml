@@ -1,0 +1,105 @@
+name: reels-post
+
+# Makes the news reels that are due and posts them to the Facebook Page and to Instagram.
+# Three a day, from the biggest stories: about 14:00, 19:00 and 23:00 Dhaka time (config.json: reel_slots).
+# A run makes a reel for every slot that has come and has none yet today, so a late or missed run is made up for.
+# What was posted is kept on the "reels-posted" branch (reels.json), so nothing is posted twice.
+# Switch it off with "reel_post": false in config.json.
+
+on:
+  schedule:
+    # UTC. Dhaka time: 13:43 and 14:43, 18:43 and 19:43, 22:43 and 23:43 (the second of each pair only makes up for a miss)
+    - cron: "43 7,8,12,13,16,17 * * *"
+  workflow_dispatch:
+    inputs:
+      count:
+        description: "How many reels to post now (empty: the ones that are due)"
+        required: false
+        default: ""
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/reels-post.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: reels-post
+  cancel-in-progress: false
+
+jobs:
+  post:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: write           # needed to save the reels-posted branch
+    steps:
+      - name: Get the code
+        uses: actions/checkout@v6
+
+      - name: Get saved data
+        uses: actions/checkout@v6
+        with:
+          ref: data
+          path: data
+          persist-credentials: false
+        continue-on-error: true
+
+      - name: Get the record of posted reels
+        uses: actions/checkout@v6
+        with:
+          ref: reels-posted
+          path: reel_state
+          persist-credentials: false
+        continue-on-error: true
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install video and voice tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg
+          pip install pillow edge-tts gTTS
+
+      - name: Make and post the reels that are due
+        id: post
+        env:
+          FB_PAGE_ID: ${{ secrets.FB_PAGE_ID }}
+          FB_PAGE_TOKEN: ${{ secrets.FB_PAGE_TOKEN }}
+          AZURE_SPEECH_KEY: ${{ secrets.AZURE_SPEECH_KEY }}
+          AZURE_SPEECH_REGION: ${{ secrets.AZURE_SPEECH_REGION }}
+          COUNT: ${{ github.event.inputs.count }}
+        run: |
+          mkdir -p reel_state
+          if [ -n "$COUNT" ]; then
+            python -m aggregator.reel post --data data --state reel_state --out reel_out --count "$COUNT"
+          else
+            python -m aggregator.reel post --data data --state reel_state --out reel_out
+          fi
+        continue-on-error: true
+
+      - name: Write a note if the run failed
+        if: steps.post.outcome == 'failure'
+        run: |
+          mkdir -p reel_state
+          printf '# The reel run failed\n\nLook at the run log in the Actions tab.\n' > reel_state/last_run.md
+
+      - name: Save the record (one commit, no history growth)
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p reel_state
+          bash scripts/save_drafts.sh "https://github.com/${GITHUB_REPOSITORY}.git" reel_state reels-posted
+
+      - name: Keep the videos for a few days
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: posted-reels
+          path: reel_out/*.mp4
+          retention-days: 3
+          if-no-files-found: ignore
