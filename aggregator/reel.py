@@ -893,13 +893,50 @@ def fresh_stories(clusters: list, state: dict) -> list:
             and not done_urls & {a["url"] for a in c["articles"]}]
 
 
+def link_targets(rec: dict) -> list:
+    """Where the link comment of a posted reel can go: the video, then the post that holds it."""
+    return [t for t in (rec.get("fb"), rec.get("fb_post")) if t]
+
+
+def put_link(rec: dict, token: str, version: str, commenter, checker) -> str:
+    """Make sure the link comment is on the reel. Returns 'done' (it is there), 'failed' (could not put it there)
+    or 'unknown' (could not even look: nothing is posted then, so a comment is never doubled). `rec['link_pending']` is
+    True from the first try to the day it is there."""
+    asked = looked = 0
+    for target in link_targets(rec):
+        asked += 1
+        try:
+            if checker(target, token, rec["link"], version):
+                return "done"
+            looked += 1
+        except social.FBError:
+            continue
+    if asked and not looked:
+        return "unknown"   # cannot see the comments: nothing is posted, so a comment is never doubled
+    for target in link_targets(rec):
+        try:
+            commenter(target, token, rec["link"], version)
+            return "done"
+        except social.FBError:
+            continue
+    return "failed"
+
+
+def ig_text(rec: dict, cfg: dict) -> str:
+    """The Instagram text of a posted reel (the Facebook text is kept in the record; older records have only the title)."""
+    base = rec.get("caption") or f"{rec['title']}\n\nবিস্তারিত কমেন্টে।\n\n#BeyondBangla"
+    return social.ig_caption(base, cfg)
+
+
 def post_reels(clusters: list, cfg: dict, env: dict, now: datetime, lexicon, names: dict, work_dir: Path, state_dir: Path,
                count=None, meta: dict = None, fetch=None, direct_ids=frozenset(), get_image=None, providers: dict = None,
-               chrome: str = "", reel_poster=None, ig_poster=None, commenter=None, sleep=time.sleep) -> dict:
+               chrome: str = "", reel_poster=None, ig_poster=None, commenter=None, checker=None) -> dict:
     """Make the reels that are due and post each to the Facebook Page and to Instagram. Returns a report dict.
-    The record of a reel is saved as soon as Facebook has it, so a failure later in the run cannot make it post twice."""
+    The record of a reel is saved as soon as Facebook has it, so a failure later in the run cannot make it post twice.
+    A reel that Instagram did not take, and a link comment that did not go through, are tried again at the next runs."""
     reel_poster = reel_poster or social.post_reel
     commenter = commenter or social.post_comment
+    checker = checker or social.has_comment
     if ig_poster is None and cfg.get("instagram", True):
         ig_poster = social.post_instagram_reel
     version = cfg.get("fb_graph_version", "v25.0")
@@ -909,20 +946,30 @@ def post_reels(clusters: list, cfg: dict, env: dict, now: datetime, lexicon, nam
     if not cfg.get("reel_post", True):
         out["note"] = "reel posting is switched off (reel_post is false in config.json)"
         return out
-    if out["mode"] == "live":   # a link comment that failed earlier gets another try, for up to a day
+    if out["mode"] == "live":
         for p in state["posted"]:
-            if p.get("link_pending") and now - datetime.fromisoformat(p["t"]) < timedelta(hours=24):
-                for target in [t for t in (p.get("fb_post"), p.get("fb")) if t]:
-                    try:
-                        commenter(target, token, p["link"], version)
-                        p["link_pending"] = False
-                        write_posted(state_dir, state, now)
-                        break
-                    except social.FBError:
-                        continue
+            age = now - datetime.fromisoformat(p["t"])
+            if p.get("link_pending") and age < timedelta(hours=24):   # a link comment that is not there yet
+                got = put_link(p, token, version, commenter, checker)
+                if got == "done":
+                    p["link_pending"] = False
+                elif got == "failed":
+                    out["problems"].append(f"the link comment on {p['id']} could not be put on the reel")
+                write_posted(state_dir, state, now)
+            if ig_poster and p.get("fb") and not p.get("ig") and p.get("ig_error") and age < timedelta(hours=12) and int(p.get("ig_tries", 1)) < 4:
+                p["ig_tries"] = int(p.get("ig_tries", 1)) + 1   # Instagram did not take it before: the video's address on Facebook is used
+                try:
+                    r = ig_poster(page_id, token, None, ig_text(p, cfg), version, state.get("ig_id", ""), p["fb"])
+                    p["ig"], state["ig_id"] = r["media"], r["ig_id"]
+                    p.pop("ig_error", None)
+                    out["note"] = (out["note"] + " " if out["note"] else "") + f"Instagram took the reel {p['id']} on a retry."
+                except social.FBError as exc:
+                    p["ig_error"] = f"{exc}{social._ig_hint(exc)}"
+                    out["problems"].append(f"Instagram refused the reel {p['id']} again (try {p['ig_tries']}): {p['ig_error']}")
+                write_posted(state_dir, state, now)
     n = out["wanted"] = reels_wanted(state, now, cfg, count)
     if n <= 0:
-        out["note"] = f"no reel is due (slots come {cfg.get('reel_slots', ['14:00', '19:00', '23:00'])}; {posted_today(state, now, cfg)} posted today)"
+        out["note"] = (out["note"] + " " if out["note"] else "") + f"no new reel is due (slots come {cfg.get('reel_slots', ['14:00', '19:00', '23:00'])}; {posted_today(state, now, cfg)} posted today)"
         return out
     if out["mode"] == "dry run":
         out["note"] = "FB_PAGE_ID or FB_PAGE_TOKEN is not set, so nothing was made or posted"
@@ -930,7 +977,7 @@ def post_reels(clusters: list, cfg: dict, env: dict, now: datetime, lexicon, nam
     by_id = {c["id"]: c for c in clusters}
     rep = pick_and_make(fresh_stories(clusters, state), dict(cfg, reel_draft_max=n), env, now, lexicon, names, work_dir, get_image,
                         providers, meta, chrome, fetch, direct_ids)
-    out["skipped"], out["problems"] = rep["skipped"], list(rep["problems"])
+    out["skipped"], out["problems"] = rep["skipped"], out["problems"] + list(rep["problems"])
     out["made"] = len(rep["made"])
     for m in rep["made"]:
         c = by_id[m["id"]]
@@ -947,34 +994,25 @@ def post_reels(clusters: list, cfg: dict, env: dict, now: datetime, lexicon, nam
         story_url = f"{cfg['site_url'].rstrip('/')}/story/{c['id']}.html"
         rec = {"id": m["id"], "t": now.isoformat(), "title": m["title"], "urls": [a["url"] for a in c["articles"]],
                "seconds": m["seconds"], "fb": res["id"], "fb_post": res.get("post_id", ""), "fb_done": bool(res.get("done")),
-               "link": social.comment_text(c, story_url), "link_pending": False}
+               "caption": m["caption"], "link": social.comment_text(c, story_url), "link_pending": True}
         state["posted"].append(rec)
         write_posted(state_dir, state, now)
         out["posted"].append({"id": m["id"], "title": m["title"], "fb": res["id"], "seconds": m["seconds"]})
-        for target in [t for t in (res.get("post_id"), res["id"]) if t]:
-            try:
-                commenter(target, token, rec["link"], version)
-                break
-            except social.FBError as exc:
-                rec["link_pending"] = True
-                out["problems"].append(f"the link comment on {m['id']} failed: {exc}{social._hint(exc)}")
+        got = put_link(rec, token, version, commenter, lambda *a: False)   # new post: nothing to look for
+        if got == "done":
+            rec["link_pending"] = False
         else:
-            rec["link_pending"] = True
-        if ig_poster:
-            text = social.ig_caption(m["caption"], cfg)
-            for attempt in (1, 2):
-                try:
-                    r = ig_poster(page_id, token, video, text, version, state.get("ig_id", ""), res["id"])
-                    rec["ig"], state["ig_id"] = r["media"], r["ig_id"]
-                    break
-                except social.FBError as exc:
-                    rec["ig_error"] = f"{exc}{social._ig_hint(exc)}"
-                    if attempt == 1 and social._transient(exc):
-                        sleep(20)
-                        continue
-                    out["problems"].append(f"Instagram refused the reel {m['id']}: {rec['ig_error']}")
-                    break
+            out["problems"].append(f"the link comment on {m['id']} did not go through; it is tried again at the next run")
         write_posted(state_dir, state, now)
+        if ig_poster:
+            rec["ig_tries"] = 1
+            try:
+                r = ig_poster(page_id, token, video, social.ig_caption(m["caption"], cfg), version, state.get("ig_id", ""), res["id"])
+                rec["ig"], state["ig_id"] = r["media"], r["ig_id"]
+            except social.FBError as exc:
+                rec["ig_error"] = f"{exc}{social._ig_hint(exc)}"
+                out["problems"].append(f"Instagram refused the reel {m['id']}: {rec['ig_error']}")
+            write_posted(state_dir, state, now)
     return out
 
 
