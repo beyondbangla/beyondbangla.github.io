@@ -110,7 +110,19 @@ A second workflow, `reel-drafts`, makes **draft** reels for the biggest stories 
 - Voice: Azure (if you add the secrets `AZURE_SPEECH_KEY` and `AZURE_SPEECH_REGION`), then Edge voice `bn-BD-NabanitaNeural`, then Google. The male Bangladeshi voice is `bn-BD-PradeepNeural`: set `reel_voice` in `config.json` to use it.
 - Results go to the `draft-reels` branch: `<id>.mp4`, `<id>.txt` (post text with hashtags) and `report.md`.
 - If the voice says a word wrongly, add a pair to `reel_voice.json`, for example `["মো:", "মোহাম্মদ"]`.
-- Settings are the `reel_*` keys in `config.json`. There is no posting step yet.
+- Settings are the `reel_*` keys in `config.json`.
+
+## Posting reels
+
+A third workflow, `reels-post`, makes the reels that are due and posts each one to the Facebook Page (as a Reel) and to Instagram (as a Reel, also on the profile grid). It uses the same secrets as the card posts: `FB_PAGE_ID` and `FB_PAGE_TOKEN`.
+
+- **Three a day**, from the stories that the most outlets carry: about 14:00, 19:00 and 23:00 Dhaka time (`reel_slots`). The workflow wakes a little before each hour (13:43, 18:43, 22:43) and again an hour later to make up for a miss.
+- A run makes a reel for every slot that has come and has none yet today. So a slot is never filled twice, and a missed one is made up at the next run. It never makes more than the slots of the day.
+- A story is not posted twice: the record of posted reels (`reels.json`, with `last_run.md` and the problems of the last run) is on the `reels-posted` branch.
+- Run it by hand: **Actions > reels-post > Run workflow**. Leave "count" empty for the reels that are due, or give a number.
+- **Switch it off** with `"reel_post": false` in `config.json`.
+- Political stories take all their sentences from one outlet's summary (`reel_one_source_cats`). Banners, page captures and thumbnails are not used as photos (`reel_photo_ratio`, `reel_photo_min_side`). To keep an outlet's pictures out of reels, add its id to `reel_photo_block_outlets`.
+- The token needs the same permissions as for the cards (`pages_manage_posts`, `pages_read_engagement`, `instagram_basic`, `instagram_content_publish`). If Facebook or Instagram refuses a reel, the reason is in `last_run.md`.
 
 ## How it works
 

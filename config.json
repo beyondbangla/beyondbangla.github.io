@@ -77,5 +77,12 @@
   "reel_max_seconds": 35,
   "reel_max_speedup": 1.12,
   "reel_voice": "bn-BD-NabanitaNeural",
-  "reel_providers": ["azure", "edge", "gtts"]
+  "reel_providers": ["azure", "edge", "gtts"],
+  "reel_post": true,
+  "reel_slots": ["14:00", "19:00", "23:00"],
+  "reel_slot_lead_minutes": 20,
+  "reel_one_source_cats": ["politics"],
+  "reel_photo_ratio": [0.5, 2.4],
+  "reel_photo_min_side": 360,
+  "reel_photo_block_outlets": []
 }
