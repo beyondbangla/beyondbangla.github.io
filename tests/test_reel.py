@@ -309,6 +309,13 @@ class DetailTests(unittest.TestCase):
         self.assertLess(res["used"], len(script))
         self.assertGreaterEqual(res["used"], 2)
 
+    def test_the_picture_part_is_cut_to_the_length_of_the_voice(self):
+        cmd = reel.video_command([Path("a.jpg"), Path("b.jpg")], 28.5, Path("o.png"), Path("caps.txt"), Path("n.wav"), Path("e.png"), Path("out.mp4"))
+        graph = cmd[cmd.index("-filter_complex") + 1]
+        self.assertIn("[v3]trim=duration=28.500", graph)
+        self.assertIn("trim=duration=28.500,setpts=PTS-STARTPTS,format=rgba[capv]", graph)
+        self.assertEqual(cmd[cmd.index("-t", cmd.index("-b:a")) + 1], f"{28.5 + reel.END_SECONDS:.3f}")
+
     def test_a_caption_piece_never_shows_a_quote_mark_that_is_left_open(self):
         self.assertEqual(reel.balanced("প্রতীক’ খেতাবপ্রাপ্ত নারীর"), "প্রতীক খেতাবপ্রাপ্ত নারীর")
         self.assertEqual(reel.balanced("এক ‘বীর প্রতীক’ নারী"), "এক ‘বীর প্রতীক’ নারী")
