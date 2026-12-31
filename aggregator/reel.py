@@ -922,6 +922,55 @@ def put_link(rec: dict, token: str, version: str, commenter, checker) -> str:
     return "failed"
 
 
+HOST_DIR = "hosted"
+
+
+def raw_url(repo: str, name: str) -> str:
+    """The public address of a file kept in the HOST_DIR folder of the reels-posted branch."""
+    return f"https://raw.githubusercontent.com/{repo}/reels-posted/{HOST_DIR}/{name}"
+
+
+def reachable(url: str, opener=urllib.request.urlopen) -> bool:
+    """True when the first two bytes of the address can be read (what Instagram does before it takes the video)."""
+    req = urllib.request.Request(url, headers={"Range": "bytes=0-1", "User-Agent": "Mozilla/5.0 (BeyondBangla reel bot)"})
+    try:
+        with opener(req, timeout=30) as resp:
+            return resp.status in (200, 206)
+    except Exception:   # noqa: BLE001 - any failure means "not yet"
+        return False
+
+
+def make_hoster(state_dir: Path, repo: str, saver=None, probe=None, sleep=time.sleep, tries: int = 14, pause: float = 5.0):
+    """A function host(name, data) that puts a video where Instagram can fetch it and returns its public address.
+    Instagram cannot take a video from Facebook's own servers, but it takes one from a public site: the file is put on the
+    reels-posted branch of this repository (public) and read from raw.githubusercontent.com. post_reels removes it afterwards."""
+    repo_root = Path(__file__).resolve().parent.parent
+    probe = probe or reachable
+
+    def save() -> None:
+        subprocess.run(["bash", "scripts/save_drafts.sh", f"https://github.com/{repo}.git", str(Path(state_dir).resolve()), "reels-posted"],
+                       cwd=repo_root, check=True, timeout=300, capture_output=True)
+
+    saver = saver or save
+
+    def host(name: str, data: bytes) -> str:
+        folder = Path(state_dir) / HOST_DIR
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / name).write_bytes(data)
+        try:
+            saver()
+        except (subprocess.SubprocessError, OSError) as exc:
+            raise social.FBError(0, f"could not put the video on the site: {type(exc).__name__}") from None
+        url = raw_url(repo, name)
+        for _ in range(tries):
+            if probe(url):
+                return url
+            sleep(pause)
+        raise social.FBError(0, "the video was put on the site but cannot be read from it yet")
+
+    return host
+
+
 def ig_text(rec: dict, cfg: dict) -> str:
     """The Instagram text of a posted reel (the Facebook text is kept in the record; older records have only the title)."""
     base = rec.get("caption") or f"{rec['title']}\n\nবিস্তারিত কমেন্টে।\n\n#BeyondBangla"
@@ -930,11 +979,14 @@ def ig_text(rec: dict, cfg: dict) -> str:
 
 def post_reels(clusters: list, cfg: dict, env: dict, now: datetime, lexicon, names: dict, work_dir: Path, state_dir: Path,
                count=None, meta: dict = None, fetch=None, direct_ids=frozenset(), get_image=None, providers: dict = None,
-               chrome: str = "", reel_poster=None, ig_poster=None, commenter=None, checker=None) -> dict:
+               chrome: str = "", reel_poster=None, ig_poster=None, commenter=None, checker=None, hoster=None,
+               downloader=None) -> dict:
     """Make the reels that are due and post each to the Facebook Page and to Instagram. Returns a report dict.
     The record of a reel is saved as soon as Facebook has it, so a failure later in the run cannot make it post twice.
-    A reel that Instagram did not take, and a link comment that did not go through, are tried again at the next runs."""
+    A reel that Instagram did not take, and a link comment that did not go through, are tried again at the next runs.
+    `hoster` (see make_hoster) puts a video on a public site, because Instagram cannot fetch one from Facebook's servers."""
     reel_poster = reel_poster or social.post_reel
+    downloader = downloader or social.download_video
     commenter = commenter or social.post_comment
     checker = checker or social.has_comment
     if ig_poster is None and cfg.get("instagram", True):
@@ -943,6 +995,32 @@ def post_reels(clusters: list, cfg: dict, env: dict, now: datetime, lexicon, nam
     page_id, token = env.get("FB_PAGE_ID", "").strip(), env.get("FB_PAGE_TOKEN", "").strip()
     state = read_posted(state_dir)
     out = {"wanted": 0, "made": 0, "posted": [], "problems": [], "note": "", "skipped": [], "mode": "live" if page_id and token else "dry run"}
+
+    def hosts_for(video, fb_id: str, rec_id: str):
+        """Where Instagram may fetch the video: the file as made (when we have it), then the copy Facebook holds."""
+        if not hoster:
+            return None
+
+        def facebook_copy() -> str:
+            src = social.video_source(fb_id, token, version)
+            if not src:
+                raise social.FBError(0, "Facebook gave no address for the video")
+            return hoster(f"{rec_id}-fb.mp4", downloader(src))
+
+        found = [("hosted copy from Facebook", facebook_copy)]
+        if video:
+            found.insert(0, ("hosted file", lambda: hoster(f"{rec_id}.mp4", video)))
+        return found
+
+    def send_ig(video, text: str, fb_id: str, rec_id: str) -> dict:
+        hosts = hosts_for(video, fb_id, rec_id)
+        if hosts is None:
+            return ig_poster(page_id, token, video, text, version, state.get("ig_id", ""), fb_id)
+        try:
+            return ig_poster(page_id, token, video, text, version, state.get("ig_id", ""), fb_id, hosts=hosts)
+        finally:
+            shutil.rmtree(Path(state_dir) / HOST_DIR, ignore_errors=True)   # the copies on the site are not kept: the next save drops them
+
     if not cfg.get("reel_post", True):
         out["note"] = "reel posting is switched off (reel_post is false in config.json)"
         return out
@@ -959,7 +1037,7 @@ def post_reels(clusters: list, cfg: dict, env: dict, now: datetime, lexicon, nam
             if ig_poster and p.get("fb") and not p.get("ig") and p.get("ig_error") and age < timedelta(hours=12) and int(p.get("ig_tries", 1)) < 4:
                 p["ig_tries"] = int(p.get("ig_tries", 1)) + 1   # Instagram did not take it before: the video's address on Facebook is used
                 try:
-                    r = ig_poster(page_id, token, None, ig_text(p, cfg), version, state.get("ig_id", ""), p["fb"])
+                    r = send_ig(None, ig_text(p, cfg), p["fb"], p["id"])
                     p["ig"], state["ig_id"] = r["media"], r["ig_id"]
                     p.pop("ig_error", None)
                     out["note"] = (out["note"] + " " if out["note"] else "") + f"Instagram took the reel {p['id']} on a retry."
@@ -1007,7 +1085,7 @@ def post_reels(clusters: list, cfg: dict, env: dict, now: datetime, lexicon, nam
         if ig_poster:
             rec["ig_tries"] = 1
             try:
-                r = ig_poster(page_id, token, video, social.ig_caption(m["caption"], cfg), version, state.get("ig_id", ""), res["id"])
+                r = send_ig(video, social.ig_caption(m["caption"], cfg), res["id"], m["id"])
                 rec["ig"], state["ig_id"] = r["media"], r["ig_id"]
             except social.FBError as exc:
                 rec["ig_error"] = f"{exc}{social._ig_hint(exc)}"
@@ -1058,8 +1136,10 @@ def post(args) -> int:
         except (OSError, ValueError, KeyError):
             feeds = []
         direct_ids = {f["id"] for f in feeds if f.get("enabled", True) and not f.get("gnews")}
+        repo = os.environ.get("GITHUB_REPOSITORY", "")
+        hoster = make_hoster(state_dir, repo) if repo and os.environ.get("GH_TOKEN") else None   # without it Instagram gets Facebook's address
         out = post_reels(clusters, cfg, os.environ, now, lexicon, cutcard.outlet_names(), work, state_dir, count=args.count, meta=meta,
-                         fetch=lead.fetch_meta if direct_ids else None, direct_ids=direct_ids)
+                         fetch=lead.fetch_meta if direct_ids else None, direct_ids=direct_ids, hoster=hoster)
     text = write_post_report(state_dir / "last_run.md", out)
     print(text)
     if os.environ.get("GITHUB_STEP_SUMMARY"):

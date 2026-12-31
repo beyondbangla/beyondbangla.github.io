@@ -765,13 +765,25 @@ def has_comment(target: str, token: str, text: str, version: str = "v25.0", time
     return any(str(c.get("message") or "").strip() == text.strip() for c in res.get("data") or [])
 
 
+def download_video(url: str, timeout: int = 180) -> bytes:
+    """The bytes of a video at a public address (used to copy the video Facebook holds)."""
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (BeyondBangla reel bot)"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return resp.read()
+    except (urllib.error.URLError, OSError) as exc:
+        raise FBError(0, f"could not download the video: {exc}") from None
+
+
 def instagram_reel(ig_id: str, token: str, video, text: str, version: str = "v25.0", timeout: int = 300,
-                   tries: int = 40, pause: float = 5.0, sleep=time.sleep, source=None) -> dict:
+                   tries: int = 40, pause: float = 5.0, sleep=time.sleep, source=None, sources=None) -> dict:
     """Publish one video as an Instagram Reel (also shown on the profile grid): make a container, wait until Instagram has
-    processed the video, publish it. Two ways to give Instagram the video, tried in this order:
-      1. its public address (`source()` gives it: the address of the video on Facebook),
+    processed the video, publish it. Ways to give Instagram the video, tried in this order:
+      1. public addresses: `sources` is a list of (label, function), each function gives an address Instagram can fetch
+         (`source` is the same for one address, labelled "by address"),
       2. the file itself (`video` bytes, sent to Instagram's upload address).
-    Whichever works is used; when both fail, the error holds the reason of each."""
+    Whichever works is used; when all fail, the error holds the reason of each.
+    Note: Instagram cannot fetch the address of a video on Facebook's own servers; a file on a public site works."""
     form = {"Content-Type": "application/x-www-form-urlencoded"}
     base = f"https://graph.facebook.com/{version}/{ig_id}/media"
     params = {"media_type": "REELS", "caption": text, "share_to_feed": "true", "access_token": token}
@@ -783,10 +795,10 @@ def instagram_reel(ig_id: str, token: str, video, text: str, version: str = "v25
             raise FBError(0, "Instagram gave no media id")
         return cid, made
 
-    def by_address() -> str:
-        url = source()
+    def by_address(give) -> str:
+        url = give()
         if not url:
-            raise FBError(0, "Facebook gave no address for the video")
+            raise FBError(0, "no public address for the video")
         return make({"video_url": url})[0]
 
     def by_upload() -> str:
@@ -806,7 +818,9 @@ def instagram_reel(ig_id: str, token: str, video, text: str, version: str = "v25
             sleep(pause)
         raise FBError(0, "Instagram was still preparing the reel")
 
-    routes = ([("by address", by_address)] if source else []) + ([("by upload", by_upload)] if video else [])
+    routes = [(label, (lambda g=give: by_address(g))) for label, give in list(sources or []) + ([("by address", source)] if source else [])]
+    if video:
+        routes.append(("by upload", by_upload))
     if not routes:
         raise FBError(0, "no way to give Instagram the video")
     reasons, container = [], ""
@@ -827,14 +841,15 @@ def instagram_reel(ig_id: str, token: str, video, text: str, version: str = "v25
 
 
 def post_instagram_reel(page_id: str, token: str, video, text: str, version: str = "v25.0", ig_id: str = "",
-                        fb_video_id: str = "") -> dict:
-    """Post the reel to the Instagram account linked to the Page. `video` may be None (a later retry): then only the
-    address of the video on Facebook is used. Returns {'ig_id': account id, 'media': the new post id}."""
+                        fb_video_id: str = "", hosts=None) -> dict:
+    """Post the reel to the Instagram account linked to the Page. `video` may be None (a later retry). `hosts` is a list of
+    (label, function) giving public addresses of the video on a site Instagram can reach; without it the address of the
+    video on Facebook is used (Instagram often cannot fetch that). Returns {'ig_id': account id, 'media': the new post id}."""
     ig_id = ig_id or instagram_id(page_id, token, version)
     if not ig_id:
         raise FBError(0, "no Instagram account is linked to this Page")
-    src = (lambda: video_source(fb_video_id, token, version)) if fb_video_id else None
-    res = instagram_reel(ig_id, token, video, text, version, source=src)
+    src = (lambda: video_source(fb_video_id, token, version)) if fb_video_id and not hosts else None
+    res = instagram_reel(ig_id, token, video, text, version, source=src, sources=hosts)
     return {"ig_id": ig_id, "media": str(res.get("id", ""))}
 
 
