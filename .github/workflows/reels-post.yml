@@ -11,8 +11,10 @@ name: reels-post
 
 on:
   schedule:
-    # UTC. Dhaka time: 13:43 and 14:43, 18:43 and 19:43, 22:43 and 23:43 (the second of each pair only makes up for a miss)
-    - cron: "43 7,8,12,13,16,17 * * *"
+    # UTC. Dhaka time: every 20 minutes from 13:03 to 14:43, from 18:03 to 19:43 and from 22:03 to 23:43.
+    # GitHub often starts a scheduled run late or skips it, so there are several tries around each slot.
+    # A run before a slot is due does nothing, and a run after a reel is posted does nothing: three reels a day at most.
+    - cron: "3,23,43 7,8,12,13,16,17 * * *"
   workflow_dispatch:
     inputs:
       count:
