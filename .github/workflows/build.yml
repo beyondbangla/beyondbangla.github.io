@@ -36,6 +36,9 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: Pillow for the tests (the reel and card tests need it)
+        run: pip install pillow
+
       - name: Run tests
         run: python -m unittest discover -s tests -t . -p "test_*.py"
 
